@@ -57,8 +57,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -70,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tms.os.launcher.model.AppInfo
 import com.tms.os.launcher.model.HomeGridItem
+import com.tms.os.launcher.ui.theme.Whereabouts
 import com.tms.os.launcher.ui.theme.wallpaperGlass
 import com.tms.os.launcher.ui.theme.IosSquircle
 import com.tms.os.launcher.ui.theme.IosText
@@ -119,7 +118,7 @@ fun IosAppIcon(
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    var iconBounds by remember { mutableStateOf(Rect.Zero) }
+    val where = remember { Whereabouts() }
 
     val scale by animateFloatAsState(
         targetValue = if (isHighlightedTarget) 1.10f else 1f,
@@ -151,12 +150,14 @@ fun IosAppIcon(
                 onClick = {
                     // iOS: tapping a jiggling icon does nothing.
                     if (isJiggleMode) Unit
-                    else if (onClickWithBounds != null && iconBounds != Rect.Zero) onClickWithBounds(iconBounds)
-                    else onClick()
+                    else {
+                        val bounds = where.bounds
+                        if (onClickWithBounds != null && bounds != Rect.Zero) onClickWithBounds(bounds) else onClick()
+                    }
                 },
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongClickWithBounds?.invoke(iconBounds) ?: onLongClick()
+                    onLongClickWithBounds?.invoke(where.bounds) ?: onLongClick()
                 }
             )
     ) {
@@ -164,7 +165,7 @@ fun IosAppIcon(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(iconSize)
-                .onGloballyPositioned { iconBounds = it.boundsInRoot() }
+                .then(where.modifier)
         ) {
             if (isHighlightedTarget) {
                 Box(
@@ -279,6 +280,8 @@ fun IosFolderIcon(
     onClickWithBounds: (Rect) -> Unit,
     onLongClick: () -> Unit,
     onRemove: (() -> Unit)? = null,
+    /** True while the folder is open: its small icons are the ones in the open panel, never both at once. */
+    appsAway: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
@@ -288,7 +291,7 @@ fun IosFolderIcon(
     val totalBadges = remember(apps) { apps.sumOf { it.badgeCount } }
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
-    var bounds by remember { mutableStateOf(Rect.Zero) }
+    val where = remember { Whereabouts() }
 
     val scale by animateFloatAsState(
         targetValue = if (isHighlightedTarget) 1.10f else if (isPressed) 0.96f else 1f,
@@ -315,7 +318,7 @@ fun IosFolderIcon(
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = { if (bounds != Rect.Zero) onClickWithBounds(bounds) },
+                onClick = { where.bounds.let { if (it != Rect.Zero) onClickWithBounds(it) } },
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onLongClick()
@@ -326,7 +329,7 @@ fun IosFolderIcon(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(iconSize)
-                .onGloballyPositioned { bounds = it.boundsInRoot() }
+                .then(where.modifier)
         ) {
             Box(
                 modifier = Modifier
@@ -336,7 +339,7 @@ fun IosFolderIcon(
             ) {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(gap),
-                    modifier = Modifier.size(iconSize - padding * 2)
+                    modifier = Modifier.size(iconSize - padding * 2).graphicsLayer { alpha = if (appsAway()) 0f else 1f }
                 ) {
                     for (row in 0 until 3) {
                         Row(

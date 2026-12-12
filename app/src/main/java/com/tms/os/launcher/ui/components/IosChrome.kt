@@ -15,6 +15,7 @@ import android.text.format.DateFormat
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +51,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
@@ -280,73 +282,61 @@ private fun BatteryGlyph(level: Int, charging: Boolean, color: Color) {
 /*                               Home Chrome                                  */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * The pill above the dock: "Suchen" at rest, the page dots while the pages move. As on iOS the
+ * pill itself stays, only what is in it changes. [selected] and [showDots] are read in here, so
+ * a page swipe touches nothing but these few dots.
+ */
 @Composable
-fun IosPageDots(
-    count: Int,
-    selected: Int,
-    modifier: Modifier = Modifier
-) {
-    if (count <= 1) return
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
-        modifier = modifier
-            .height(24.dp)
-            .widthIn(min = 72.dp)
-            .wallpaperGlass(CircleShape, tint = IosMaterial.pill)
-            .padding(horizontal = 14.dp)
-            .semantics { contentDescription = "Seite ${selected + 1} von $count" }
-    ) {
-        repeat(count) { i ->
-            val active = i == selected
-            val size by animateDpAsState(
-                targetValue = if (active) 5.5.dp else 5.dp,
-                animationSpec = spring(stiffness = 700f),
-                label = "dotSize"
-            )
-            val alpha by animateFloatAsState(
-                targetValue = if (active) 1f else 0.42f,
-                animationSpec = spring(stiffness = 700f),
-                label = "dotAlpha"
-            )
-            Box(
-                modifier = Modifier
-                    .size(size)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = alpha))
-            )
-        }
-    }
-}
-
-@Composable
-fun IosSearchButton(
+fun IosPagePill(
     text: String,
+    count: Int,
+    selected: () -> Int,
+    showDots: () -> Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+    // A single page has no dots: the label simply stays.
+    val dots = showDots() && count > 1
+    val t = animateFloatAsState(if (dots) 1f else 0f, tween(180), label = "pill")
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
             .height(24.dp)
             .widthIn(min = 72.dp)
             .wallpaperGlass(CircleShape, tint = IosMaterial.pill)
-            .clickable(onClick = onClick)
+            .clickable(enabled = !dots, onClick = onClick)
             .padding(horizontal = 10.dp)
             .semantics { contentDescription = text }
     ) {
-        Icon(
-            imageVector = Icons.Rounded.Search,
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(
-            text = text,
-            color = Color.White,
-            style = IosText.caption.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.1).sp, lineHeight = 14.sp)
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+            modifier = Modifier.graphicsLayer { alpha = 1f - t.value }
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = text,
+                color = Color.White,
+                style = IosText.caption.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.1).sp, lineHeight = 14.sp)
+            )
+        }
+        if (count > 1) Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+            modifier = Modifier.graphicsLayer { alpha = t.value }
+        ) {
+            val now = selected()
+            repeat(count) { i ->
+                val alpha = animateFloatAsState(if (i == now) 1f else 0.42f, tween(140), label = "dot")
+                Box(Modifier.size(5.5.dp).graphicsLayer { this.alpha = alpha.value }.clip(CircleShape).background(Color.White))
+            }
+        }
     }
 }
 

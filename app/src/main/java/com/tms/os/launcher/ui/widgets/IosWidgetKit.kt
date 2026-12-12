@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -956,12 +957,16 @@ fun IosSmartStack(
         if (pager.isScrollInProgress) dotsVisible = true
         else { delay(1400); dotsVisible = false }
     }
-    val dotsAlpha by androidx.compose.animation.core.animateFloatAsState(if (dotsVisible) 1f else 0f, androidx.compose.animation.core.tween(220), label = "dots")
+    val dotsAlpha = androidx.compose.animation.core.animateFloatAsState(if (dotsVisible) 1f else 0f, androidx.compose.animation.core.tween(220), label = "dots")
     Box(modifier) {
         androidx.compose.foundation.pager.VerticalPager(
             state = pager,
             modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp)),
-            pageSpacing = 12.dp
+            pageSpacing = 12.dp,
+            // The same spring as the home pages; every widget of the stack is ready before it slides in.
+            flingBehavior = com.tms.os.launcher.ui.motion.rememberIosPagerFling(pager),
+            beyondViewportPageCount = kinds.size,
+            overscrollEffect = remember { com.tms.os.launcher.ui.motion.IosRubberBand(paged = true) }
         ) { i ->
             IosWidget(kinds[i], size, env, Modifier.fillMaxSize())
         }
@@ -970,7 +975,7 @@ fun IosSmartStack(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .offset(x = 11.dp)
-                .alpha(dotsAlpha)
+                .then(Modifier.graphicsLayer { alpha = dotsAlpha.value })
         ) {
             repeat(kinds.size) { i ->
                 Box(Modifier.size(5.dp).clip(CircleShape).background(Color.White.copy(alpha = if (i == pager.currentPage) 1f else 0.35f)))

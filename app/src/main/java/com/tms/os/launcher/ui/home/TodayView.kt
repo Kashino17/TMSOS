@@ -58,7 +58,7 @@ fun TodayView(
             Modifier
                 .fillMaxSize()
                 .combinedClickable(remember { MutableInteractionSource() }, null, onClick = { if (jiggle) onExitJiggle() }, onLongClick = onEnterJiggle)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(rememberScrollState(), flingBehavior = com.tms.os.launcher.ui.motion.rememberIosFling())
                 .padding(horizontal = edge)
         ) {
             Spacer(Modifier.height(9.dp))

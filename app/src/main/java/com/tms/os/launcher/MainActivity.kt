@@ -11,6 +11,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.tms.os.launcher.ui.LauncherHomeScreen
+import com.tms.os.launcher.ui.motion.DisplayRate
 import com.tms.os.launcher.viewmodel.LauncherViewModel
 
 class MainActivity : ComponentActivity() {
@@ -57,6 +58,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        with(DisplayRate) { useFastestDisplayMode() }
         viewModel.refreshSystemStatus()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Folded and unfolded are two displays with modes of their own.
+        with(DisplayRate) { useFastestDisplayMode() }
     }
 }

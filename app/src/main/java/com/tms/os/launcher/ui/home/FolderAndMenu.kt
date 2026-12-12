@@ -121,6 +121,9 @@ import kotlin.math.roundToInt
 
 private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
+/** Back into the icon: quick and without a swing, measured from iOS. */
+private val FolderClose = spring(dampingRatio = 1f, stiffness = 600f, visibilityThreshold = 0.004f)
+
 /* ========================================================================== */
 /*                                 Open folder                                */
 /* ========================================================================== */
@@ -156,6 +159,8 @@ fun IosFolderView(
     dragEdge: Int = 0,
     onSlots: (FolderSlots, Int) -> Unit = { _, _ -> },
     onClosed: () -> Unit = {},
+    /** The folder starts shrinking: the home screen behind it comes back at the same time, not afterwards. */
+    onClosing: () -> Unit = {},
     onDragStart: (AppInfo, Offset, Offset, Offset) -> Unit = { _, _, _, _ -> },
     onDragMove: (Offset) -> Unit = {},
     onDragEnd: () -> Unit = {},
@@ -176,9 +181,9 @@ fun IosFolderView(
     LaunchedEffect(folder.folderId, open) {
         if (open) {
             closing = false
-            progress.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 300f))
+            progress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 330f))
         } else {
-            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = 420f))
+            progress.animateTo(0f, FolderClose)
             closed()
         }
     }
@@ -196,8 +201,9 @@ fun IosFolderView(
         closing = true
         focus.clearFocus(); keyboard?.hide()
         if (title.isNotBlank() && title.trim() != folder.title) onRename(title.trim())
+        onClosing()
         scope.launch {
-            progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = 420f))
+            progress.animateTo(0f, FolderClose)
             onDismiss(); then()
         }
     }
@@ -324,20 +330,30 @@ fun IosFolderView(
                         } else {
                             val s = lerp(0.6f, 1f, p); scaleX = s; scaleY = s
                         }
-                        alpha = (p * 3f).coerceIn(0f, 1f)
                         transformOrigin = TransformOrigin.Center
                     }
                     .size(panelW, panelH)
-                    .shadow(30.dp, RoundedCornerShape(36.dp), ambientColor = Color.Black.copy(alpha = 0.15f), spotColor = Color.Black.copy(alpha = 0.25f))
-                    .wallpaperGlass(RoundedCornerShape(36.dp), tint = IosMaterial.folder)
                     .combinedClickable(remember { MutableInteractionSource() }, null, enabled = open, onClick = {}, onLongClick = onEnterJiggle)
             ) {
-                HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = dragPkg == null) { page ->
+                // Only the glass fades. The apps are there from the first moment: they are the
+                // small icons of the folder that grow into their places, as on iOS.
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer { alpha = (progress.value * 2.6f).coerceIn(0f, 1f) }
+                        .shadow(30.dp, RoundedCornerShape(36.dp), ambientColor = Color.Black.copy(alpha = 0.15f), spotColor = Color.Black.copy(alpha = 0.25f))
+                        .wallpaperGlass(RoundedCornerShape(36.dp), tint = IosMaterial.folder)
+                )
+                HorizontalPager(
+                    pager, Modifier.fillMaxSize(), userScrollEnabled = dragPkg == null,
+                    flingBehavior = com.tms.os.launcher.ui.motion.rememberIosPagerFling(pager),
+                    overscrollEffect = remember { com.tms.os.launcher.ui.motion.IosRubberBand(paged = true) }
+                ) { page ->
                     BoxWithConstraints(
                         Modifier
                             .fillMaxSize()
                             .padding(horizontal = padH, vertical = padV)
-                            .graphicsLayer { alpha = ((progress.value - 0.45f) / 0.55f).coerceIn(0f, 1f) }
+                            .graphicsLayer { alpha = (progress.value * 12f).coerceIn(0f, 1f) }
                     ) {
                         val cellW = maxWidth / 3
                         val pitch = (maxHeight - rowH) / 2
@@ -421,7 +437,9 @@ fun IosAppMenu(
     onMoveToFolder: (String) -> Unit,
     onCreateFolder: (String) -> Unit,
     onLaunch: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** The menu starts closing: the blur behind it goes at the same time. */
+    onClosing: () -> Unit = {}
 ) {
     val progress = remember(app.packageName) { Animatable(0f) }
     val scope = rememberCoroutineScope()
@@ -439,6 +457,7 @@ fun IosAppMenu(
         if (closing) return
         closing = true
         focus.clearFocus(); keyboard?.hide()
+        onClosing()
         scope.launch {
             progress.animateTo(0f, spring(dampingRatio = 1f, stiffness = 650f))
             onDismiss(); then()

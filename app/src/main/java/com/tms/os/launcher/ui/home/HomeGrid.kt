@@ -155,6 +155,8 @@ fun Modifier.homeDragGesture(
     onStart: (Offset, Offset) -> Unit,
     onMove: (Offset) -> Unit,
     onEnd: () -> Unit,
+    /** Asked at finger-down, so that opening something does not rebuild every icon on the page. */
+    allowed: () -> Boolean = { true },
     /** Finger-down position in root coordinates: false leaves the touch to everything else. */
     canStart: (Offset) -> Boolean = { true }
 ): Modifier = composed {
@@ -166,6 +168,7 @@ fun Modifier.homeDragGesture(
     // them pointerInput keys would cancel the very gesture that is running.
     val jiggleNow by rememberUpdatedState(jiggle)
     val enabledNow by rememberUpdatedState(enabled)
+    val allowedNow by rememberUpdatedState(allowed)
     val canStartNow by rememberUpdatedState(canStart)
     this
         .onGloballyPositioned { coords = it }
@@ -174,7 +177,7 @@ fun Modifier.homeDragGesture(
             val holdMs = viewConfiguration.longPressTimeoutMillis
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                if (!enabledNow) return@awaitEachGesture
+                if (!enabledNow || !allowedNow()) return@awaitEachGesture
                 if (coords?.let { canStartNow(it.localToRoot(down.position)) } == false) return@awaitEachGesture
                 if (!jiggleNow) {
                     val interrupted = withTimeoutOrNull(holdMs) {

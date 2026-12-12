@@ -79,15 +79,19 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.layout.requiredWidth
 import kotlin.math.roundToInt
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onInterceptKeyBeforeSoftKeyboard
+import androidx.compose.ui.input.key.type
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -125,6 +129,7 @@ import com.tms.os.launcher.model.AppInfo
 import com.tms.os.launcher.model.AppQuickAction
 import com.tms.os.launcher.model.ContactItem
 import com.tms.os.launcher.model.LauncherSettings
+import com.tms.os.launcher.ui.motion.letTouchesThrough
 import com.tms.os.launcher.ui.theme.HomeStrings
 import com.tms.os.launcher.ui.theme.IosSquircle
 import com.tms.os.launcher.ui.theme.IosStrings
@@ -174,13 +179,102 @@ class SpotlightExtras(
 )
 
 /**
+ * Spotlight with its own view of the state: typing changes many fields several times per
+ * letter, and only this part of the tree listens to them.
+ */
+@Composable
+fun SpotlightHost(
+    viewModel: com.tms.os.launcher.viewmodel.LauncherViewModel,
+    progress: () -> Float,
+    strings: IosStrings,
+    hs: HomeStrings,
+    /** The home screen's "Suchen" pill (root coordinates): the field grows out of it. */
+    origin: androidx.compose.ui.geometry.Rect?,
+    /** How far that pill has moved sideways with the dock since then, in screen widths. */
+    originShift: () -> Float,
+    /** The home screen has settled: Spotlight may be built invisibly, ready for its first frame. */
+    ready: Boolean,
+    /** Called before another app comes to the front. */
+    onLeave: () -> Unit,
+    /** The finger pushes Spotlight back up: the progress it has left (1 = fully open). */
+    onPush: (Float) -> Unit,
+    /** Let go: speed in progress per second, and whether it closes. */
+    onPushEnd: (Float, Boolean) -> Unit
+) {
+    val state by viewModel.uiState.collectAsState()
+    val askPhotos = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        viewModel.refreshSpotlightAccess()
+        if (!viewModel.spotlightContent.hasFileAccess()) viewModel.requestFileAccess()
+    }
+    val extras = remember(
+        state.spotlightTopActions, state.spotlightSuggestedActions, state.spotlightSettings, state.spotlightFiles, state.spotlightPhotos,
+        state.spotlightPhotoAccess, state.spotlightFileAccess, state.appMap, state.spotlightNotes, state.spotlightPeople
+    ) {
+        val appMap = state.appMap
+        SpotlightExtras(
+            topActions = state.spotlightTopActions,
+            suggestedActions = state.spotlightSuggestedActions,
+            settings = state.spotlightSettings,
+            files = state.spotlightFiles,
+            photos = state.spotlightPhotos,
+            notes = state.spotlightNotes,
+            people = state.spotlightPeople,
+            appLabel = { pkg -> appMap[pkg]?.displayLabel ?: pkg },
+            onNote = { id -> onLeave(); viewModel.openSpotlightNote(id) },
+            mediaAccess = state.spotlightPhotoAccess && state.spotlightFileAccess,
+            iconOf = { pkg -> appMap[pkg]?.iconBitmap },
+            thumbnail = { uri, px -> viewModel.spotlightContent.thumbnail(uri, px) },
+            onQuickAction = { a -> if (viewModel.uiState.value.isSpotlightOpen) { onLeave(); viewModel.runQuickAction(a); viewModel.closeSpotlight() } },
+            onSetting = { hit -> onLeave(); viewModel.openSpotlightSetting(hit) },
+            onFile = { f -> onLeave(); viewModel.openSpotlightFile(f) },
+            onPhoto = { ph -> onLeave(); viewModel.openSpotlightPhoto(ph) },
+            onFilesApp = { onLeave(); viewModel.openFilesApp() },
+            onGallery = { onLeave(); viewModel.openGallery() },
+            onAllowMedia = {
+                if (!viewModel.spotlightContent.hasPhotoAccess()) askPhotos.launch(
+                    if (android.os.Build.VERSION.SDK_INT >= 33) android.Manifest.permission.READ_MEDIA_IMAGES else android.Manifest.permission.READ_EXTERNAL_STORAGE
+                ) else viewModel.requestFileAccess()
+            }
+        )
+    }
+    IosSpotlight(
+        visible = state.isSpotlightOpen,
+        ready = ready,
+        progress = progress,
+        query = state.spotlightQuery,
+        results = state.spotlightResults,
+        contacts = state.spotlightContacts,
+        mathResult = state.spotlightMathResult,
+        settings = state.settings,
+        strings = strings,
+        hs = hs,
+        extras = extras,
+        origin = origin,
+        originShift = originShift,
+        onQueryChange = viewModel::updateSpotlightQuery,
+        // A tap that lands while it fades away belongs to the home screen.
+        onAppClick = { app -> if (viewModel.uiState.value.isSpotlightOpen) { onLeave(); viewModel.launchFromSpotlight(app.packageName) } },
+        onAppLongClick = { app -> viewModel.selectAppForContextMenu(app) },
+        onContactCall = { contact -> viewModel.dialContact(contact.phoneNumber) },
+        onContactMessage = { contact -> viewModel.messageContact(contact.phoneNumber) },
+        onWebSearch = { query, engine -> viewModel.searchWeb(query, engine) },
+        onPush = onPush,
+        onPushEnd = onPushEnd,
+        onClose = { viewModel.closeSpotlight() }
+    )
+}
+
+/**
  * Spotlight, as on the iPhone: the home screen blurs behind it (drawn by the
  * home screen), the search field sits right above the keyboard and becomes a
  * bar at the bottom once the results are scrolled.
  *  - empty query: "Siri-Vorschläge" (eight apps) and shortcut suggestions;
  *  - typing: Toptreffer with its quick actions, web suggestion, settings,
  *    apps, contacts, files, photos and "In Apps suchen".
- * [progress] (0..1) follows the pull-down finger.
+ *
+ * [progress] (0..1) follows the finger. It is read only while placing and drawing: opening and
+ * closing moves finished layers and composes nothing. The content stays composed while
+ * Spotlight is closed (unplaced: not drawn, not touchable), so its first frame costs nothing.
  */
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -197,55 +291,80 @@ fun IosSpotlight(
     extras: SpotlightExtras,
     /** The home screen's "Suchen" pill (root coordinates): the field grows out of it. */
     origin: androidx.compose.ui.geometry.Rect? = null,
+    originShift: () -> Float = { 0f },
+    ready: Boolean = true,
     onQueryChange: (String) -> Unit,
     onAppClick: (AppInfo) -> Unit,
     onAppLongClick: (AppInfo) -> Unit,
     onContactCall: (ContactItem) -> Unit,
     onContactMessage: (ContactItem) -> Unit,
     onWebSearch: (String, String) -> Unit,
+    onPush: (Float) -> Unit = {},
+    onPushEnd: (Float, Boolean) -> Unit = { _, _ -> },
     onClose: () -> Unit
 ) {
-    val shown by remember { derivedStateOf { visible || progress() > 0.002f } }
-    if (!shown) return
+    val visibleNow by rememberUpdatedState(visible)
+    // Closing runs through the same progress values as a pull; only a pull may call the keyboard.
+    val wasOpen = remember { booleanArrayOf(false) }
+    if (visible) wasOpen[0] = true
+    val closing = remember { { wasOpen[0] } }
+    val shown by remember { derivedStateOf { visibleNow || progress() > 0.002f } }
+    if (!shown) wasOpen[0] = false
+    if (!ready && !shown) return
 
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     var focused by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    val bottom = rememberSpotlightBottom(visible, shown, expectKeyboard = settings.autoOpenKeyboardInSpotlight)
+    // Android needs a third of a second to bring the keyboard. It is called while the finger still
+    // pulls, as soon as letting go would open Spotlight, so that both arrive together.
+    if (settings.autoOpenKeyboardInSpotlight) LaunchedEffect(Unit) {
+        var called = false
+        androidx.compose.runtime.snapshotFlow { if (visibleNow) 2 else if (progress() > 0.36f) 1 else 0 }.collect { at ->
+            if (at == 1 && !called && !closing()) { called = true; runCatching { focus.requestFocus() }; keyboard?.show() }
+            if (at == 0 && called) { called = false; focusManager.clearFocus(); keyboard?.hide() }
+            if (at == 2) called = false
+        }
+    }
     LaunchedEffect(visible) {
-        if (visible && settings.autoOpenKeyboardInSpotlight) {
-            delay(40); runCatching { focus.requestFocus() }; keyboard?.show()
-        } else if (!visible) { focusManager.clearFocus(); keyboard?.hide() }
+        if (visible) {
+            scroll.scrollTo(0)
+            if (settings.autoOpenKeyboardInSpotlight) {
+                // The frame that starts the motion first, then the keyboard joins in.
+                androidx.compose.runtime.withFrameNanos { }
+                runCatching { focus.requestFocus() }; keyboard?.show()
+            }
+        } else { focusManager.clearFocus(); keyboard?.hide() }
     }
     if (visible) BackHandler(onBack = onClose)
 
     val imeUp = WindowInsets.isImeVisible
-    val dropKeyboard by rememberUpdatedState { if (focused) { focusManager.clearFocus(); keyboard?.hide() } }
+    val dropKeyboard by rememberUpdatedState { bottom.letGo(); if (focused) { focusManager.clearFocus(); keyboard?.hide() } }
 
     // Scrolling the results puts the keyboard away (the field drops to the bottom bar).
-    // Whatever upward drag the list cannot use (at its end, or nothing to scroll) closes Spotlight.
-    val closeNow by rememberUpdatedState(onClose)
-    // Only the suggestions close when pushed past their end; results just stop, as on iOS.
+    // Pushing the suggestions up further than they go carries Spotlight back to the home screen,
+    // under the finger; results just stop, as on iOS.
     val closeOnOverscroll by rememberUpdatedState(query.isBlank())
-    val dismissPx = with(LocalDensity.current) { 52.dp.toPx() }
-    val scrollLink = remember(dismissPx) {
+    val push by rememberUpdatedState(onPush)
+    val pushEnd by rememberUpdatedState(onPushEnd)
+    val density = LocalDensity.current
+    val pusher = remember(density) {
+        with(density) { SpotlightPusher(range = 300.dp.toPx(), enough = 64.dp.toPx(), push = { push(it) }, end = { v, close -> pushEnd(v, close) }) }
+    }
+    val scrollLink = remember(pusher) {
         object : NestedScrollConnection {
-            var pulled = 0f
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && kotlin.math.abs(available.y) > 1f) dropKeyboard()
-                return Offset.Zero
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (kotlin.math.abs(available.y) > 1f) dropKeyboard()
+                return if (available.y > 0f) Offset(0f, pusher.by(available.y)) else Offset.Zero
             }
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (source != NestedScrollSource.UserInput || !closeOnOverscroll) return Offset.Zero
-                if (available.y < 0f) {
-                    pulled -= available.y
-                    if (pulled > dismissPx) { pulled = 0f; closeNow() }
-                    return available
-                }
-                pulled = 0f
-                return Offset.Zero
+                if (source != NestedScrollSource.UserInput || !closeOnOverscroll || available.y >= 0f) return Offset.Zero
+                return Offset(0f, pusher.by(available.y))
             }
-            override suspend fun onPreFling(available: Velocity): Velocity { pulled = 0f; return Velocity.Zero }
+            override suspend fun onPreFling(available: Velocity): Velocity = if (pusher.release(available.y)) available else Velocity.Zero
         }
     }
 
@@ -264,60 +383,75 @@ fun IosSpotlight(
     var fewerSuggestions by remember { mutableStateOf(false) }
     var moreResults by remember(q) { mutableStateOf(false) }
     var moreApps by remember(q) { mutableStateOf(false) }
-    val p = { progress().coerceIn(0f, 1f) }
+    val p = remember(progress) { { progress().coerceIn(0f, 1f) } }
 
     Box(
         Modifier
+            .layout { measurable, constraints ->
+                val page = measurable.measure(constraints)
+                layout(page.width, page.height) { if (shown) page.place(0, 0) }
+            }
+            .letTouchesThrough(!visible)
             .fillMaxSize()
-            // The blurred home screen lies underneath; this only darkens it a little more.
-            .background(Color.Black.copy(alpha = 0.001f))
-            .drawWithContent {
+            .drawWithCache {
                 // iOS: the home screen is blurred beyond recognition and sinks into a dark,
                 // even grey that is a touch lighter in the middle.
-                val t = p()
-                drawRect(Color(0xFF0C0C0E).copy(alpha = 0.80f * t))
-                drawRect(
-                    Brush.radialGradient(
-                        listOf(Color.White.copy(alpha = 0.075f * t), Color.Transparent),
-                        center = Offset(size.width / 2f, size.height * 0.42f),
-                        radius = size.maxDimension * 0.62f
-                    )
+                val glow = Brush.radialGradient(
+                    listOf(Color.White.copy(alpha = 0.075f), Color.Transparent),
+                    center = Offset(size.width / 2f, size.height * 0.42f),
+                    radius = size.maxDimension * 0.62f
                 )
-                drawContent()
+                onDrawBehind {
+                    val t = p()
+                    drawRect(Color(0xFF0C0C0E), alpha = 0.80f * t)
+                    drawRect(glow, alpha = t)
+                }
             }
             // Tap on empty space or swipe up: back to the home screen. Only while it is open:
             // a half-pulled, nearly invisible Spotlight must never swallow the home screen's touches.
             .clickable(remember { MutableInteractionSource() }, null, enabled = visible, onClick = onClose)
             .pointerInput(visible) {
                 if (!visible) return@pointerInput
-                var total = 0f
+                val speed = androidx.compose.ui.input.pointer.util.VelocityTracker()
                 detectVerticalDragGestures(
-                    onDragStart = { total = 0f },
-                    onVerticalDrag = { _, dy -> total += dy },
-                    onDragEnd = { if (total < -60.dp.toPx()) onClose() }
+                    onDragStart = { speed.resetTracking() },
+                    onVerticalDrag = { change, dy -> speed.addPosition(change.uptimeMillis, change.position); dropKeyboard(); pusher.by(dy) },
+                    onDragCancel = { pusher.release(0f) },
+                    onDragEnd = { pusher.release(speed.calculateVelocity().y) }
                 )
             }
     ) {
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .layout { measurable, constraints ->
+                    // Out of sight it keeps still, whatever other keyboards do.
+                    val up = if (shown) bottom.px() else bottom.rest()
+                    val page = measurable.measure(constraints.copy(minHeight = 0, maxHeight = (constraints.maxHeight - up).coerceAtLeast(0)))
+                    layout(constraints.maxWidth, constraints.maxHeight) { page.place(0, 0) }
+                }
+        ) {
             // ------------------------------------------------------------ content
             Box(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    // Results slide away under the status bar instead of being cut off.
                     .graphicsLayer {
-                        compositingStrategy = CompositingStrategy.Offscreen
-                        // The results appear once the field has arrived, like on the iPhone.
-                        alpha = ((p() - 0.35f) / 0.65f).coerceIn(0f, 1f)
-                        translationY = (1f - p()) * 24.dp.toPx()
+                        // The results come down into place while they appear, together with the field.
+                        val raw = progress()
+                        alpha = ((raw - 0.06f) / 0.7f).coerceIn(0f, 1f)
+                        translationY = -(1f - raw) * 22.dp.toPx()
+                        // Scrolled results slide away under the status bar instead of being cut off;
+                        // only that needs a buffer of its own.
+                        compositingStrategy = if (scroll.value > 0) CompositingStrategy.Offscreen else CompositingStrategy.ModulateAlpha
                     }
-                    .drawWithContent {
-                        drawContent()
+                    .drawWithCache {
                         val fade = 64.dp.toPx()
-                        drawRect(
-                            Brush.verticalGradient(0f to Color.Transparent, fade to Color.Black, startY = 0f, endY = fade),
-                            blendMode = BlendMode.DstIn
-                        )
+                        val edge = Brush.verticalGradient(0f to Color.Transparent, 1f to Color.Black, startY = 0f, endY = fade)
+                        onDrawWithContent {
+                            drawContent()
+                            if (scroll.value > 0) drawRect(edge, blendMode = BlendMode.DstIn)
+                        }
                     }
             ) {
                 Column(
@@ -326,10 +460,10 @@ fun IosSpotlight(
                         .widthIn(max = 620.dp)
                         .fillMaxWidth()
                         .nestedScroll(scrollLink)
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(scroll, enabled = visible, flingBehavior = com.tms.os.launcher.ui.motion.rememberIosFling())
                         .windowInsetsPadding(WindowInsets.statusBars)
                         .padding(top = 18.dp, bottom = 14.dp)
-                        .clickable(remember { MutableInteractionSource() }, null, onClick = onClose)
+                        .clickable(remember { MutableInteractionSource() }, null, enabled = visible, onClick = onClose)
                 ) {
                     AnimatedContent(
                         targetState = q.isEmpty(),
@@ -364,145 +498,266 @@ fun IosSpotlight(
 
             // --------------------------------------------------------- search field
             // Above the keyboard while typing; a bar at the very bottom once the keyboard is away.
-            // On the way in the field *is* the home screen's "Suchen" pill: it grows out of the
-            // pill's place and size and shrinks back into it when Spotlight closes.
             val idle = !imeUp && !focused && q.isNotEmpty()
-            var slot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
-            val morphFrom = origin?.takeIf { it.width > 0f && it.height > 0f }
-            Box(
-                Modifier
+            val wake = { runCatching { focus.requestFocus() }; keyboard?.show(); Unit }
+            SpotlightField(
+                progress = p,
+                origin = origin?.takeIf { it.width > 0f && it.height > 0f },
+                originShift = originShift,
+                pillText = strings.search,
+                idle = idle,
+                modifier = Modifier
                     .align(Alignment.CenterHorizontally)
                     .widthIn(max = 620.dp)
                     .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = if (imeUp) 8.dp else 6.dp)
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .onGloballyPositioned { slot = it.boundsInRoot() }
-            ) {
-                // 0 = the pill, 1 = the field.
-                val m = { if (morphFrom == null || slot.width <= 0f) 1f else p() }
-                Box(
-                    Modifier
-                        .layout { measurable, constraints ->
-                            val t = m()
-                            val w = constraints.maxWidth
-                            val h = constraints.maxHeight
-                            if (morphFrom == null || t >= 1f) {
-                                val pl = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(w, h))
-                                layout(w, h) { pl.place(0, 0) }
-                            } else {
-                                val cw = (morphFrom.width + (w - morphFrom.width) * t).roundToInt().coerceAtLeast(1)
-                                val ch = (morphFrom.height + (h - morphFrom.height) * t).roundToInt().coerceAtLeast(1)
-                                val pl = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(cw, ch))
-                                val dx = ((morphFrom.left - slot.left) * (1f - t)).roundToInt()
-                                val dy = ((morphFrom.top - slot.top) * (1f - t)).roundToInt()
-                                layout(w, h) { pl.place(dx, dy) }
-                            }
-                        }
-                        .graphicsLayer {
-                            // Without a pill to grow from: a short scale-in instead.
-                            if (morphFrom == null) {
-                                val t = p()
-                                alpha = (t * 2f).coerceAtMost(1f)
-                                scaleX = 0.6f + 0.4f * t; scaleY = 0.85f + 0.15f * t
-                            }
-                        }
-                        .drawBehind {
-                            val t = m()
-                            // Pill material -> field material.
-                            val fill = androidx.compose.ui.graphics.lerp(Color(0xD1242426), Color(0xB83A3A3E), t)
-                            val r = size.height / 2f
-                            drawRoundRect(fill, cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r))
-                            drawRoundRect(
-                                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.05f))),
-                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 0.7.dp.toPx())
+                    .clickable(remember { MutableInteractionSource() }, null, enabled = visible) { wake() },
+                lead = {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxHeight().padding(start = 14.dp)) {
+                        Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.62f), modifier = Modifier.size(21.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Box {
+                            if (query.isEmpty()) Text(
+                                strings.searchPlaceholder,
+                                style = IosText.body.copy(color = Color.White.copy(alpha = 0.5f)),
+                                maxLines = 1
+                            )
+                            BasicTextField(
+                                value = query,
+                                onValueChange = onQueryChange,
+                                singleLine = true,
+                                textStyle = IosText.body.copy(color = Color.White, textAlign = if (idle) TextAlign.Center else TextAlign.Start),
+                                cursorBrush = SolidColor(Color(0xFF0A84FF)),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = {
+                                    if (top != null) onAppClick(top) else if (q.isNotEmpty()) onWebSearch(q, "google")
+                                }),
+                                modifier = Modifier
+                                    .width(IntrinsicSize.Min)
+                                    .widthIn(min = 2.dp)
+                                    .focusRequester(focus)
+                                    // "Back" closes Spotlight in one go, as a swipe does on iOS, instead of
+                                    // first taking only the keyboard away.
+                                    .onInterceptKeyBeforeSoftKeyboard { key ->
+                                        if (key.key != androidx.compose.ui.input.key.Key.Back || !visible) false
+                                        else { if (key.type == androidx.compose.ui.input.key.KeyEventType.KeyUp) onClose(); true }
+                                    }
+                                    .onFocusChanged { focused = it.isFocused }
                             )
                         }
-                        .clip(CircleShape)
-                        .clickable(remember { MutableInteractionSource() }, null) { runCatching { focus.requestFocus() }; keyboard?.show() }
-                ) {
-                    // Icon and text glide from the pill's centre to the field's left edge and grow to body size.
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .align(BiasAlignment(horizontalBias = if (idle) 0f else -m(), verticalBias = 0f))
-                            .graphicsLayer {
-                                val t = m()
-                                val s = 0.72f + 0.28f * t
-                                scaleX = s; scaleY = s
-                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (idle) 0.5f else 0.5f * (1f - t), 0.5f)
-                            }
-                            .padding(start = 14.dp, end = 12.dp)
-                            .then(if (idle || m() < 1f) Modifier else Modifier.fillMaxWidth())
-                    ) {
-                        Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.62f + 0.38f * (1f - m())), modifier = Modifier.size(21.dp))
-                        Spacer(Modifier.width(7.dp))
-                        Row(Modifier.then(if (idle || m() < 1f) Modifier else Modifier.weight(1f)), verticalAlignment = Alignment.CenterVertically) {
-                            Box {
-                                if (query.isEmpty()) Text(
-                                    strings.searchPlaceholder,
-                                    style = IosText.body.copy(color = Color.White.copy(alpha = 0.5f + 0.5f * (1f - m())), fontWeight = if (m() < 0.5f) FontWeight.Bold else FontWeight.Normal),
-                                    maxLines = 1
-                                )
-                                BasicTextField(
-                                    value = query,
-                                    onValueChange = onQueryChange,
-                                    singleLine = true,
-                                    textStyle = IosText.body.copy(color = Color.White, textAlign = if (idle) TextAlign.Center else TextAlign.Start),
-                                    cursorBrush = SolidColor(Color(0xFF0A84FF)),
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                                    keyboardActions = KeyboardActions(onGo = {
-                                        if (top != null) onAppClick(top) else if (q.isNotEmpty()) onWebSearch(q, "google")
-                                    }),
-                                    modifier = Modifier
-                                        .width(IntrinsicSize.Min)
-                                        .widthIn(min = 2.dp)
-                                        .focusRequester(focus)
-                                        .onFocusChanged { focused = it.isFocused }
-                                )
-                            }
-                            // Completion: the app that Return opens, "gm — Google Maps".
-                            if (top != null && q.isNotEmpty() && !idle) {
-                                Text(
-                                    "— ${top.displayLabel}",
-                                    style = IosText.body.copy(color = Color.White.copy(alpha = 0.45f)),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .padding(start = 5.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.White.copy(alpha = 0.09f))
-                                        .clickable { onAppClick(top) }
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                )
-                            }
-                            if (!idle && m() >= 1f) Spacer(Modifier.weight(1f))
+                        // Completion: the app that Return opens, "gm — Google Maps".
+                        if (top != null && q.isNotEmpty() && !idle) {
+                            Text(
+                                "— ${top.displayLabel}",
+                                style = IosText.body.copy(color = Color.White.copy(alpha = 0.45f)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(start = 5.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color.White.copy(alpha = 0.09f))
+                                    .clickable { onAppClick(top) }
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
                         }
-                        if (m() >= 1f || idle) {
-                            Spacer(Modifier.width(8.dp))
-                            if (query.isNotEmpty()) {
-                                Icon(
-                                    Icons.Rounded.Cancel, null, tint = Color.White.copy(alpha = 0.55f),
-                                    modifier = Modifier.size(20.dp).clickable(remember { MutableInteractionSource() }, null) {
-                                        onQueryChange(""); runCatching { focus.requestFocus() }; keyboard?.show()
+                    }
+                },
+                trail = {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxHeight().padding(start = 8.dp, end = 12.dp)) {
+                        if (query.isNotEmpty()) {
+                            Icon(
+                                Icons.Rounded.Cancel, null, tint = Color.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(20.dp).clickable(remember { MutableInteractionSource() }, null) { onQueryChange(""); wake() }
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.Mic, null, tint = Color.White.copy(alpha = 0.62f),
+                                modifier = Modifier.size(22.dp).clickable(remember { MutableInteractionSource() }, null) {
+                                    runCatching {
+                                        dictate.launch(
+                                            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                                                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
+                                        )
                                     }
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Rounded.Mic, null, tint = Color.White.copy(alpha = 0.62f),
-                                    modifier = Modifier.size(22.dp).clickable(remember { MutableInteractionSource() }, null) {
-                                        runCatching {
-                                            dictate.launch(
-                                                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
-                                            )
-                                        }
-                                    }
-                                )
-                            }
+                                }
+                            )
                         }
                     }
                 }
+            )
+        }
+    }
+}
+
+/**
+ * How much room Spotlight leaves at the bottom. Android's keyboard starts late and then runs on
+ * its own curve; following it made the field drop to the screen edge first and climb back up. So the
+ * field goes straight to where the keyboard is going to be - its height is remembered - and
+ * while closing it simply stays there, so that field and pill share one single motion.
+ */
+private class SpotlightBottom(private val live: () -> Int, private val bar: () -> Int, private val aimed: () -> Int) {
+    private var waiting by mutableStateOf(false)
+    private var held by mutableStateOf(-1)
+    var knownAt = -1
+
+    fun opening(expectKeyboard: Boolean) { held = -1; waiting = expectKeyboard }
+    fun closing() { held = px() }
+    /** The keyboard is sent away or came differently: from here on only the real one counts. */
+    fun letGo() { waiting = false }
+
+    fun rest(): Int = maxOf(knownAt, bar())
+
+    fun px(): Int = when {
+        held >= 0 -> held
+        waiting -> maxOf(live(), aimed(), bar())
+        else -> maxOf(live(), bar())
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun rememberSpotlightBottom(visible: Boolean, shown: Boolean, expectKeyboard: Boolean): SpotlightBottom {
+    val density = LocalDensity.current
+    val context = LocalContext.current
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val prefs = remember { context.getSharedPreferences("spotlight_motion", android.content.Context.MODE_PRIVATE) }
+    // Folded and unfolded the keyboard has different heights.
+    val key = "keyboard_${configuration.screenWidthDp}x${configuration.screenHeightDp}"
+    val ime = WindowInsets.ime
+    val bars = WindowInsets.navigationBars
+    val target = WindowInsets.imeAnimationTarget.getBottom(density)
+    var known by remember(key) { mutableStateOf(prefs.getInt(key, 0)) }
+    LaunchedEffect(target, visible, key) {
+        // Only what stays counts: the target passes through other values while the keyboard switches.
+        if (visible && target > 0) { delay(400); if (target != known) { known = target; prefs.edit().putInt(key, target).apply() } }
+    }
+    val aimed = androidx.compose.animation.core.animateIntAsState(
+        if (target > 0) target else known, androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 420f), label = "keyboardHeight"
+    )
+    val bottom = remember(density, ime, bars) { SpotlightBottom({ ime.getBottom(density) }, { bars.getBottom(density) }, { aimed.value }) }
+    // While composing, not in an effect: the very first frame of the motion already aims right.
+    val was = remember { booleanArrayOf(false, true) }
+    if (was[0] != visible) {
+        was[0] = visible
+        if (visible) bottom.opening(expectKeyboard && known > 0) else bottom.closing()
+    } else if (was[1] != shown || known != bottom.knownAt) {
+        // Gone from the screen: the next pull aims at the keyboard from its first pixel on.
+        if (!visible && !shown) { bottom.knownAt = known; bottom.opening(expectKeyboard && known > 0) }
+    }
+    was[1] = shown
+    LaunchedEffect(visible) {
+        // No keyboard after all (a hardware keyboard, say): back to the bottom bar.
+        if (visible && expectKeyboard) { delay(1500); bottom.letGo() }
+    }
+    return bottom
+}
+
+/** Spotlight pushed up by the finger: how far, and what happens when the finger lets go. */
+private class SpotlightPusher(
+    private val range: Float,
+    private val enough: Float,
+    private val push: (Float) -> Unit,
+    private val end: (Float, Boolean) -> Unit
+) {
+    private var pushed = 0f
+
+    /** Moves by [dy] (negative = up) and returns what was used. */
+    fun by(dy: Float): Float {
+        val next = (pushed - dy).coerceIn(0f, range)
+        val used = pushed - next
+        if (used != 0f) { pushed = next; push(1f - pushed / range) }
+        return used
+    }
+
+    /** True when there was something to let go of. */
+    fun release(speed: Float): Boolean {
+        if (pushed <= 0f) return false
+        val close = speed < 400f && (pushed > enough || speed < -500f)
+        pushed = 0f
+        end((speed / range).coerceIn(-12f, 12f), close)
+        return true
+    }
+}
+
+/**
+ * The search field. On its way in it *is* the home screen's "Suchen" pill: it leaves the pill's place
+ * and size and grows into the field, the pill's label melting into the field's content - and back
+ * again when Spotlight closes. Everything is measured once; the motion only re-places layers.
+ */
+@Composable
+private fun SpotlightField(
+    progress: () -> Float,
+    origin: androidx.compose.ui.geometry.Rect?,
+    originShift: () -> Float,
+    pillText: String,
+    idle: Boolean,
+    modifier: Modifier,
+    lead: @Composable () -> Unit,
+    trail: @Composable () -> Unit
+) {
+    val centred = androidx.compose.animation.core.animateFloatAsState(
+        if (idle) 1f else 0f, androidx.compose.animation.core.spring(dampingRatio = 1f, stiffness = 380f), label = "fieldIdle"
+    )
+    // The field's outline right now, in its own coordinates. Written while placing, read while drawing.
+    val outline = remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    androidx.compose.ui.layout.Layout(
+        contents = listOf(
+            lead,
+            trail,
+            {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Search, null, tint = Color.White, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(pillText, color = Color.White, maxLines = 1, style = IosText.caption.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.1).sp, lineHeight = 14.sp))
+                }
+            }
+        ),
+        modifier = modifier.drawBehind {
+            val t = if (origin == null) 1f else progress()
+            val r = outline.value
+            if (r.width <= 0f) return@drawBehind
+            val radius = androidx.compose.ui.geometry.CornerRadius(r.height / 2f, r.height / 2f)
+            val shade = if (origin == null) (progress() * 2f).coerceAtMost(1f) else 1f
+            // Pill material -> field material.
+            drawRoundRect(androidx.compose.ui.graphics.lerp(Color(0xD1242426), Color(0xB83A3A3E), t), r.topLeft, r.size, radius, alpha = shade)
+            drawRoundRect(Color.White.copy(alpha = 0.11f), r.topLeft, r.size, radius, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 0.7.dp.toPx()), alpha = shade)
+        }
+    ) { (leads, trails, pills), constraints ->
+        val w = constraints.maxWidth
+        val h = 48.dp.roundToPx()
+        val right = trails.first().measure(androidx.compose.ui.unit.Constraints(maxWidth = w, minHeight = h, maxHeight = h))
+        val left = leads.first().measure(androidx.compose.ui.unit.Constraints(maxWidth = (w - right.width).coerceAtLeast(0), minHeight = h, maxHeight = h))
+        val pill = pills.first().measure(androidx.compose.ui.unit.Constraints())
+        layout(w, h) {
+            val t = progress()
+            val here = coordinates?.positionInRoot() ?: Offset.Zero
+            val full = androidx.compose.ui.geometry.Rect(0f, 0f, w.toFloat(), h.toFloat())
+            // Swiped to another page while closing: the pill leaves with the dock, and the field after it.
+            val aside = originShift() * (coordinates?.findRootCoordinates()?.size?.width ?: 0)
+            val from = origin?.translate(aside - here.x, -here.y)
+            val r = when {
+                from != null -> androidx.compose.ui.geometry.lerp(from, full, t)
+                // Without a pill to grow from: a short widening instead.
+                else -> full.inflate(0f).let { androidx.compose.ui.geometry.Rect(w * 0.2f * (1f - t), h * 0.08f * (1f - t), w - w * 0.2f * (1f - t), h - h * 0.08f * (1f - t)) }
+            }
+            outline.value = r
+            val s = r.height / h
+            val fieldAlpha = ((t - 0.12f) / 0.5f).coerceIn(0f, 1f)
+            val c = centred.value
+            val leadX = r.left + (r.width - left.width * s) / 2f * c
+            left.placeWithLayer(0, 0) {
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
+                translationX = leadX; translationY = r.top; scaleX = s; scaleY = s; alpha = fieldAlpha
+            }
+            right.placeWithLayer(0, 0) {
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
+                translationX = r.right - right.width * s; translationY = r.top; scaleX = s; scaleY = s; alpha = fieldAlpha
+            }
+            if (from != null && t < 0.62f) pill.placeWithLayer(0, 0) {
+                val z = 1f + 0.45f * t
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0.5f)
+                translationX = r.center.x - pill.width / 2f; translationY = r.center.y - pill.height / 2f
+                scaleX = z; scaleY = z; alpha = (1f - t / 0.6f).coerceIn(0f, 1f)
             }
         }
     }

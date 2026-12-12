@@ -11,7 +11,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.LocalOverscrollConfiguration
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -36,8 +36,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.PagerDefaults
-import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -101,8 +99,6 @@ import com.tms.os.launcher.ui.components.IosAppLibraryPage
 import com.tms.os.launcher.ui.components.IosLibraryCategoryView
 import com.tms.os.launcher.ui.components.IosCustomizeSheet
 import com.tms.os.launcher.ui.components.IosFolderIcon
-import com.tms.os.launcher.ui.components.IosPageDots
-import com.tms.os.launcher.ui.components.IosSearchButton
 import com.tms.os.launcher.ui.home.IosSpotlight
 import com.tms.os.launcher.ui.home.AlertAction
 import com.tms.os.launcher.ui.home.GridGeometry
@@ -126,7 +122,20 @@ import com.tms.os.launcher.ui.home.homeDragGesture
 import com.tms.os.launcher.ui.home.jiggle
 import com.tms.os.launcher.ui.home.reorderFor
 import com.tms.os.launcher.ui.home.span
+import com.tms.os.launcher.ui.components.IosPagePill
+import com.tms.os.launcher.ui.home.SpotlightHost
+import com.tms.os.launcher.ui.motion.IosHomeRun
+import com.tms.os.launcher.ui.motion.IosPageRubberBandFactory
+import com.tms.os.launcher.ui.motion.IosRubberBandFactory
+import com.tms.os.launcher.ui.motion.IosSpring
+import com.tms.os.launcher.ui.motion.rememberIosPagerFling
 import com.tms.os.launcher.ui.theme.IosMaterial
+import com.tms.os.launcher.ui.theme.Whereabouts
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.tms.os.launcher.ui.theme.IosMetrics
 import com.tms.os.launcher.ui.theme.IosText
 import com.tms.os.launcher.ui.theme.LocalWallpaperBackdrop
@@ -165,7 +174,8 @@ fun LauncherHomeScreen(
     viewModel: LauncherViewModel,
     onOpenSettingsActivity: () -> Unit
 ) {
-    val state by viewModel.uiState.collectAsState()
+    val settings by remember(viewModel) { viewModel.uiState.map { it.settings }.distinctUntilChanged() }
+        .collectAsState(viewModel.uiState.value.settings)
     var revision by remember { mutableStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current
     DisposableEffect(lifecycle) {
@@ -175,11 +185,13 @@ fun LauncherHomeScreen(
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val backdrop = rememberWallpaperBackdrop(
-            IntSize(constraints.maxWidth, constraints.maxHeight), state.settings.useSystemWallpaper, revision
+            IntSize(constraints.maxWidth, constraints.maxHeight), settings.useSystemWallpaper, revision
         )
         CompositionLocalProvider(
             LocalWallpaperBackdrop provides backdrop,
-            com.tms.os.launcher.ui.theme.LocalLauncherSettings provides state.settings
+            com.tms.os.launcher.ui.theme.LocalLauncherSettings provides settings,
+            // Every list and page gives way at its end like on iOS instead of stopping dead.
+            LocalOverscrollFactory provides IosRubberBandFactory
         ) {
             LauncherHomeContent(viewModel, onOpenSettingsActivity)
         }
@@ -189,7 +201,9 @@ fun LauncherHomeScreen(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActivity: () -> Unit) {
-    val state by viewModel.uiState.collectAsState()
+    // Without what only Spotlight shows: typing there must not rebuild the home screen behind it.
+    val state by remember(viewModel) { viewModel.uiState.map { it.homeOnly() }.distinctUntilChanged() }
+        .collectAsState(viewModel.uiState.value.homeOnly())
     val settings = state.settings
     val strings = remember(settings.appLanguage) { iosStrings(settings.appLanguage) }
     val hs = remember(settings.appLanguage) { homeStrings(settings.appLanguage) }
@@ -238,7 +252,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
     val md = remember { MinimalDragState() }
     val minimalRects = remember { androidx.compose.runtime.mutableStateMapOf<String, Rect>() }
     // Smart Stacks scroll vertically; a pull-down that starts on one must not open Spotlight.
-    val stackRects = remember { androidx.compose.runtime.mutableStateMapOf<String, Rect>() }
+    val stackRects = remember { PlaceBook() }
 
     suspend fun refreshStatusBarTone() {
         statusBarLightContent = withContext(Dispatchers.IO) { !WallpaperTone.isTopBandLight(context) }
@@ -247,14 +261,22 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> leftToApp = true
+                Lifecycle.Event.ON_STOP -> {
+                    leftToApp = true
+                    // An app covers the screen: whatever was still fading is simply gone on return.
+                    if (!viewModel.uiState.value.isSpotlightOpen) scope.launch { spotlight.snapTo(0f); viewModel.spotlightGone() }
+                }
                 Lifecycle.Event.ON_RESUME -> {
-                    viewModel.refreshScreenTime()
-                    viewModel.refreshSolvado()
-                    viewModel.refreshSpotlightAccess()
-                    // Notes may have changed in the Notes app: the widget and Spotlight re-read them.
-                    com.tms.os.launcher.notes.NoteStore.get(context).reloadIfChanged()
-                    scope.launch { refreshStatusBarTone() }
+                    scope.launch {
+                        // After the home screen has flown in: new figures in the middle of it would cost frames.
+                        delay(600)
+                        viewModel.refreshScreenTime()
+                        viewModel.refreshSolvado()
+                        viewModel.refreshSpotlightAccess()
+                        // Notes may have changed in the Notes app: the widget and Spotlight re-read them.
+                        com.tms.os.launcher.notes.NoteStore.get(context).reloadIfChanged()
+                        refreshStatusBarTone()
+                    }
                     if (loadingNow) leftToApp = false
                     else if (leftToApp || homeZoom.value != 1f) {
                         leftToApp = false
@@ -273,36 +295,43 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
 
     // Spotlight follows the finger; the committed open/closed state lives in the VM.
     LaunchedEffect(state.isSpotlightOpen) {
-        // Slow enough to see the "Suchen" pill grow into the field (and shrink back), as on iOS.
-        spotlight.animateTo(
-            if (state.isSpotlightOpen) 1f else 0f,
-            if (state.isSpotlightOpen) spring(dampingRatio = 0.9f, stiffness = 190f) else spring(dampingRatio = 1f, stiffness = 260f)
-        )
+        // One spring both ways (measured from iOS). It takes over the speed the finger left behind.
+        val open = state.isSpotlightOpen
+        spotlight.animateTo(if (open) 1f else 0f, IosSpring.spotlight())
+        // What was found stays on screen while it fades and is cleared only when it is gone.
+        if (!open) viewModel.spotlightGone()
     }
 
     val suggestions = remember(state.categorizedApps) { state.categorizedApps[AppCategory.SUGGESTIONS].orEmpty().take(16) }
-    val widgetEnv = WidgetEnv(
-        strings = hs,
-        language = settings.appLanguage,
-        dark = isSystemInDarkTheme(),
-        city = settings.weatherCity,
-        tempC = settings.weatherTempCelsius,
-        highC = settings.weatherHighCelsius,
-        lowC = settings.weatherLowCelsius,
-        weatherCode = settings.weatherCode,
-        condition = settings.weatherCondition,
-        fahrenheit = settings.useFahrenheit,
-        forecast = state.weatherForecast,
-        batteryPercent = state.batteryPercent,
-        note = settings.quickNoteText,
-        suggestedApps = suggestions,
-        onAppClick = { viewModel.launchApp(it.packageName) },
-        screenMinutes = state.screenTime.takeIf { it.granted }?.totalMinutes,
-        screenTop = remember(state.screenTime, state.appMap) { state.screenTime.top.mapNotNull { (pkg, m) -> state.appMap[pkg]?.let { it to m } } },
-        solvado = state.solvado,
-        onSolvadoRefresh = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.refreshSolvado(force = true) },
-        editing = state.isJiggleMode
-    )
+    val dark = isSystemInDarkTheme()
+    val screenTop = remember(state.screenTime, state.appMap) { state.screenTime.top.mapNotNull { (pkg, m) -> state.appMap[pkg]?.let { it to m } } }
+    // One instance until something a widget shows changes: a new one would rebuild every widget.
+    val widgetEnv = remember(
+        hs, settings, dark, state.weatherForecast, state.batteryPercent, suggestions, state.screenTime, screenTop, state.solvado, state.isJiggleMode
+    ) {
+        WidgetEnv(
+            strings = hs,
+            language = settings.appLanguage,
+            dark = dark,
+            city = settings.weatherCity,
+            tempC = settings.weatherTempCelsius,
+            highC = settings.weatherHighCelsius,
+            lowC = settings.weatherLowCelsius,
+            weatherCode = settings.weatherCode,
+            condition = settings.weatherCondition,
+            fahrenheit = settings.useFahrenheit,
+            forecast = state.weatherForecast,
+            batteryPercent = state.batteryPercent,
+            note = settings.quickNoteText,
+            suggestedApps = suggestions,
+            onAppClick = { viewModel.launchApp(it.packageName) },
+            screenMinutes = state.screenTime.takeIf { it.granted }?.totalMinutes,
+            screenTop = screenTop,
+            solvado = state.solvado,
+            onSolvadoRefresh = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.refreshSolvado(force = true) },
+            editing = state.isJiggleMode
+        )
+    }
 
     fun appForWidget(kind: WidgetKind): AppInfo? {
         val keys = when (kind) {
@@ -403,15 +432,28 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
         LaunchedEffect(pagerState) {
             snapshotFlow { pagerState.isScrollInProgress }.collect { scrolling ->
                 if (!scrolling && kotlin.math.abs(pagerState.currentPageOffsetFraction) > 0.001f) {
-                    runCatching { pagerState.animateScrollToPage(pagerState.currentPage) }
+                    runCatching { pagerState.animateScrollToPage(pagerState.currentPage, animationSpec = IosSpring.page()) }
                 }
             }
         }
         val libraryPage = homePageCount + 1
+        // Right after the start only what is visible is built; the rest follows once the screen rests.
+        var allPagesReady by remember { mutableStateOf(false) }
+        // The GPU builds its blur programs on first use, which held up the very first opening after a
+        // start. A few practically invisible frames of it (blur in dp), while nothing moves, take that away.
+        var warmUp by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+        LaunchedEffect(state.isLoading) {
+            if (state.isLoading) return@LaunchedEffect
+            delay(900)
+            allPagesReady = true
+            delay(700)
+            for (blur in listOf(3f, 6f, 10f, 18f, 34f)) { warmUp = blur; repeat(2) { androidx.compose.runtime.withFrameNanos { } } }
+            warmUp = 0f
+        }
         // The *settled* page on purpose: reading currentPage here would rebuild this
         // whole screen in the middle of every page swipe. Anything that must follow
         // the finger (dots, dock fade) reads the pager inside its own small scope.
-        val isAppLibrary = pagerState.settledPage == libraryPage
+        val isAppLibrary by remember(pagerState, libraryPage) { derivedStateOf { pagerState.settledPage == libraryPage } }
         // The library is "active" only while it rests on screen; the first move of a page swipe ends that.
         // The library counts as left only when it really moved away (a fifth of a page or more).
         // A pager that merely "scrolls" by a few pixels - the window resizing for the keyboard,
@@ -425,41 +467,73 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
             val elsewhere = !pagerState.isScrollInProgress && pagerState.settledPage != pagerState.pageCount - 1
             !swipedAway && !elsewhere
         }
-        val isToday = pagerState.settledPage == 0
-        val homePageIndex = (pagerState.settledPage - 1).coerceIn(0, homePageCount - 1)
+        val isToday by remember(pagerState) { derivedStateOf { pagerState.settledPage == 0 } }
+        // Asked when needed, not read here: between two home pages nothing has to be rebuilt.
+        fun homePageIndex() = (pagerState.settledPage - 1).coerceIn(0, homePageCount - 1)
+        val awayFromFirst by remember(pagerState) { derivedStateOf { pagerState.settledPage != 1 } }
 
         LaunchedEffect(state.homePressGeneration) {
             if (state.homePressGeneration > 0) {
                 showCustomizeSheet = false; showGallery = false; showMinimalSetup = false; solvadoWidgetId = null
                 if (openPod != null) { podClosing = true; podProgress.animateTo(0f, PodCloseSpring); openPod = null }
-                if (pagerState.currentPage != 1) pagerState.animateScrollToPage(1, animationSpec = spring(dampingRatio = 1f, stiffness = 300f))
+                if (pagerState.currentPage != 1) pagerState.animateScrollToPage(1, animationSpec = IosHomeRun)
             }
         }
-        BackHandler(enabled = showCustomizeSheet || showMinimalSetup || solvadoWidgetId != null || pagerState.settledPage != 1 || state.isAnyOverlayOpen || state.isJiggleMode) {
+        BackHandler(enabled = showCustomizeSheet || showMinimalSetup || solvadoWidgetId != null || awayFromFirst || state.isAnyOverlayOpen || state.isJiggleMode) {
             when {
                 solvadoWidgetId != null -> solvadoWidgetId = null
                 showMinimalSetup -> showMinimalSetup = false
                 showCustomizeSheet -> showCustomizeSheet = false
                 state.isAnyOverlayOpen || state.isJiggleMode -> viewModel.handleBackOrHomePress()
-                else -> scope.launch { pagerState.animateScrollToPage(1) }
+                else -> scope.launch { pagerState.animateScrollToPage(1, animationSpec = IosHomeRun) }
             }
         }
 
         val anyOverlay = state.isSpotlightOpen || state.activeFolder != null ||
             state.activeCategoryModal != null || state.selectedAppForMenu != null || showCustomizeSheet || showMinimalSetup || solvadoWidgetId != null || showGallery || openPod != null
-        // Folder, menu and gallery sit on a frosted home screen. The frost is the
-        // home content redrawn at 1/8 size and blurred there (64x fewer pixels than a
-        // full-size blur, and nothing is read back from the GPU), then stretched back.
-        val needsFrost = state.activeFolder != null || fs.active || state.selectedAppForMenu != null || showGallery
-        val frost = animateFloatAsState(if (needsFrost) 1f else 0f, tween(280, easing = IosEase), label = "frost")
+        // Folder, menu, gallery and Spotlight sit on a blurred home screen. As on iOS the blur
+        // itself grows with the motion (no cross-fade to a finished picture). The home content is
+        // redrawn at a quarter of its size and blurred there: 16x fewer pixels, nothing read back.
+        // Folder and menu say when they begin to close, so that the home screen clears together with them.
+        var folderLeaving by remember { mutableStateOf(false) }
+        var menuLeaving by remember { mutableStateOf(false) }
+        LaunchedEffect(state.activeFolder?.folderId) { folderLeaving = false }
+        LaunchedEffect(state.selectedAppForMenu?.packageName) { menuLeaving = false }
+        val folderThere = state.activeFolder != null && !folderLeaving
+        val menuThere = state.selectedAppForMenu != null && !menuLeaving
+        val needsFrost = folderThere || fs.active || menuThere || showGallery
+        val frost = animateFloatAsState(if (needsFrost) 1f else 0f, tween(220, easing = IosEase), label = "frost")
         val canFrost = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val showFrost by remember { androidx.compose.runtime.derivedStateOf { frost.value > 0.002f } }
         val homeLayer = rememberGraphicsLayer()
         val frostLayer = rememberGraphicsLayer()
         val homeScale by animateFloatAsState(
-            if (state.selectedAppForMenu != null) 0.985f else 1f, spring(dampingRatio = 0.9f, stiffness = 420f), label = "homeScale"
+            if (menuThere) 0.985f else 1f, spring(dampingRatio = 0.9f, stiffness = 420f), label = "homeScale"
         )
-        val overlayGlass = animateFloatAsState(if (anyOverlay) 1f else 0f, tween(220), label = "glass")
+        // Spotlight brings its own, finger-driven blur.
+        val glassNeeded = needsFrost || state.activeCategoryModal != null || showCustomizeSheet || showMinimalSetup || solvadoWidgetId != null || openPod != null
+        val overlayGlass = animateFloatAsState(if (glassNeeded) 1f else 0f, tween(220, easing = IosEase), label = "glass")
+
+        /** Blur of the home content in px: light behind a folder, beyond recognition under Spotlight. */
+        val folderBlur = with(density) { 10.dp.toPx() }
+        val spotlightBlur = with(density) { 34.dp.toPx() }
+        fun homeBlur(): Float {
+            val sp = spotlight.value.coerceIn(0f, 1f)
+            // The blur runs ahead of the motion, as measured.
+            return maxOf(frost.value * folderBlur, spotlightBlur * (1f - Math.pow((1f - sp).toDouble(), 1.8).toFloat()))
+        }
+        /** The blurred copy covers the sharp one within the first few px of blur. */
+        fun frostCover(): Float = (homeBlur() / with(density) { 2.5.dp.toPx() }).coerceIn(0f, 1f)
+
+        /** How far dock and search pill have moved out with the last / first home page, in pages. */
+        fun chromeShift(): Float {
+            val pos = pagerState.currentPage + pagerState.currentPageOffsetFraction
+            return when {
+                pos < 1f -> (1f - pos).coerceAtMost(1f)
+                pos > homePageCount -> -(pos - homePageCount).coerceAtMost(1f)
+                else -> 0f
+            }
+        }
 
         /** 1 on Today View / App Library, 0 on a home page; read only in draw. */
         fun edgeFraction(): Float {
@@ -500,10 +574,16 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
         val dockPkgs = drag.dockOrder ?: state.dockPackages
         val dockApps = if (minimalDock) minimalApps.take(dockCount)
         else remember(dockPkgs, state.appMap) { dockPkgs.take(dockCount).mapNotNull { state.appMap[it] } }
-        var dockRect by remember { mutableStateOf(Rect.Zero) }
-        val dockIconRects = remember { androidx.compose.runtime.mutableStateMapOf<String, Rect>() }
+        // Asked only while something is dragged; as states they would be written in every frame of a swipe.
+        val dockPlace = remember { Whereabouts() }
+        val dockIconRects = remember { PlaceBook() }
         // Where the "Suchen" pill sits: Spotlight's field grows out of it and shrinks back into it.
-        var searchPillRect by remember { mutableStateOf<Rect?>(null) }
+        val searchPill = remember { Whereabouts() }
+        var pillOrigin by remember { mutableStateOf<Rect?>(null) }
+        fun noteSearchPill() {
+            if (spotlight.value > 0.002f) return
+            pillOrigin = searchPill.bounds.takeIf { it.width > 0f && edgeFraction() < 0.01f } ?: pillOrigin
+        }
         // Folder whose panel owns the running gesture: it must stay composed until the drop.
         var ownerFolder by remember { mutableStateOf<HomeGridItem.FolderItem?>(null) }
         val recentApps = remember(state.recentPackages, state.appMap) { state.recentPackages.mapNotNull { state.appMap[it] } }
@@ -511,27 +591,26 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
         // ------------------------------------------------------------ wallpaper
         val backdrop = LocalWallpaperBackdrop.current
         if (!settings.useSystemWallpaper) Box(Modifier.fillMaxSize().background(Color(0xFF202132)))
-        backdrop.image?.let {
-            Image(it, null, contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    val s = 1f + (homeZoom.value - 1f) * 0.35f
-                    scaleX = s; scaleY = s
-                })
-        }
-        backdrop.glass?.let {
-            Image(it, null, contentScale = androidx.compose.ui.layout.ContentScale.FillBounds,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    val sp = spotlight.value.coerceIn(0f, 1f)
-                    alpha = maxOf(overlayGlass.value, sp, edgeFraction())
-                    // Under Spotlight the wallpaper melts into an even tone, as on iOS.
-                    renderEffect = if (sp > 0.01f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-                        BlurEffect(sp * 60.dp.toPx(), sp * 60.dp.toPx(), TileMode.Clamp) else null
-                })
-        }
-        // Today View and App Library also dim the wallpaper a little, like iOS.
+        // Sharp, soft, frosted, even tone: four pictures made once. Moving through them looks like a
+        // blur that grows with the finger, without the GPU blurring a full screen in every frame.
         Box(Modifier.fillMaxSize().graphicsLayer {
-            alpha = maxOf(edgeFraction() * 0.62f, spotlight.value.coerceIn(0f, 1f) * 0.34f, overlayGlass.value * 0.45f)
-        }.background(Color.Black))
+            val z = 1f + (homeZoom.value - 1f) * 0.35f
+            scaleX = z; scaleY = z
+        }.drawBehind {
+            val sp = spotlight.value.coerceIn(0f, 1f)
+            val level = maxOf(2f * maxOf(overlayGlass.value, edgeFraction()), 3f * sp)
+            val full = IntSize(size.width.roundToInt(), size.height.roundToInt())
+            val steps = listOf(backdrop.image, backdrop.soft, backdrop.glass, backdrop.veil)
+            steps.forEachIndexed { i, picture ->
+                // A picture is hidden once the next one covers it completely.
+                val shown = (level - (i - 1)).coerceIn(0f, 1f)
+                val covered = i < steps.lastIndex && level >= i + 1f
+                if (picture != null && shown > 0f && !covered) drawImage(picture, dstSize = full, alpha = if (i == 0) 1f else shown)
+            }
+            // Today View and App Library also dim the wallpaper a little, like iOS.
+            val dim = maxOf(edgeFraction() * 0.62f, sp * 0.34f, overlayGlass.value * 0.45f)
+            if (dim > 0f) drawRect(Color.Black.copy(alpha = dim))
+        })
 
         // ------------------------------------------------------ grid geometry
         var gridOrigin by remember { mutableStateOf(Offset.Zero) }
@@ -636,7 +715,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 return
             }
             // Over the dock: apps slot into it (if there is room), the grid closes its gap.
-            if (item is HomeGridItem.AppItem && dockRect.contains(pointer)) {
+            if (item is HomeGridItem.AppItem && dockPlace.bounds.contains(pointer)) {
                 val pkg = item.packageName
                 val base = (drag.dockOrder ?: state.dockPackages).filterNot { it == pkg }
                 drag.overDock = true
@@ -646,6 +725,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 // The grid keeps the item until the drop: removing it now would dispose
                 // the composable that owns this very gesture.
                 if (base.size < dockCount) {
+                    val dockRect = dockPlace.bounds
                     val slot = ((pointer.x - dockRect.left) / (dockRect.width / (base.size + 1))).toInt().coerceIn(0, base.size)
                     val next = base.toMutableList().apply { add(slot, pkg) }
                     if (next != drag.dockOrder) drag.dockOrder = next
@@ -745,7 +825,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
             }
             // Never lose an app: if it never reached a grid slot, it goes to the end of this page.
             if (folderTarget == null && finalOrder.none { it.id == item.id }) {
-                finalOrder = reorderFor(finalOrder + item, item, Hover(homePageIndex * perScreen, columns - 1, rows - 1, null, false), pages)
+                finalOrder = reorderFor(finalOrder + item, item, Hover(homePageIndex() * perScreen, columns - 1, rows - 1, null, false), pages)
             }
             if (pkg != null && state.dockPackages.contains(pkg)) viewModel.setDockOrder(state.dockPackages - pkg)
             ownerFolder = null
@@ -797,7 +877,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
             override fun enterJiggle() { haptic.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.setJiggleMode(true) }
             override fun exitJiggle() { if (state.isJiggleMode) viewModel.setJiggleMode(false) }
             override fun remove(item: HomeGridItem) { removeTarget = item }
-            override fun stackBounds(id: String, r: Rect?) { if (r == null) stackRects.remove(id) else stackRects[id] = r }
+            override fun stackPlaced(id: String, at: LayoutCoordinates) = stackRects.put(id, at)
             override fun startDrag(item: HomeGridItem, downAt: Offset, at: Offset) = dragStart(item, downAt, at)
             override fun startExternalDrag(pkg: String, iconTopLeft: Offset, downAt: Offset, at: Offset) = externalDragStart(pkg, iconTopLeft, downAt, at)
             override fun moveDrag(at: Offset) {
@@ -877,13 +957,15 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 showMinimalSetup = true
             }
             override fun placeAt(h: Hover) = placeDragged(h)
-            override fun spotlight() { viewModel.openSpotlight() }
+            override fun spotlight() { noteSearchPill(); viewModel.openSpotlight() }
             override fun pod(title: String, apps: List<AppInfo>, origin: Rect) {
                 openPod = OpenPod(title, apps, origin)
                 podClosing = false
                 scope.launch { podProgress.animateTo(1f, spring(dampingRatio = 0.9f, stiffness = 140f)) }  // calm grow, ~0.5 s
             }
-            override fun dockIconBounds(pkg: String, r: Rect) { dockIconRects[pkg] = r }
+            override fun dragAllowed() = !anyOverlay || state.selectedAppForMenu != null
+            override fun shift(): Float = chromeShift()
+            override fun folderOpen(id: String) = state.activeFolder?.folderId == id
             override fun edge(): Float = edgeFraction()
             override fun pageForDots(): Int = (pagerState.currentPage - 1).coerceIn(0, (homePageCount - 1).coerceAtLeast(0))
             override fun isPaging(): Boolean = pagerState.isScrollInProgress
@@ -978,7 +1060,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 delay(620)
                 val target = (pagerState.currentPage + drag.edge).coerceIn(1, homePageCount)
                 if (target == pagerState.currentPage) break
-                pagerState.animateScrollToPage(target, animationSpec = spring(dampingRatio = 1f, stiffness = 260f))
+                pagerState.animateScrollToPage(target, animationSpec = IosSpring.page())
                 // The next finger move picks the cell on the new page.
                 drag.hover = null
                 delay(300)
@@ -1001,7 +1083,10 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                         tracker.addPosition(down.uptimeMillis, down.position)
                         var pulling = false
                         var opened = false
-                        val onStack = stackRects.values.any { it.contains(down.position) }
+                        var releaseSpeed = 0f
+                        // Caught while it is still closing: the finger goes on from there.
+                        var startedAt = 0f
+                        val onStack = stackRects.anyContains(down.position)
                         // However the pull ends – release, a second finger, the system taking the
                         // gesture, this handler being restarted – Spotlight ends up open or closed.
                         try { while (true) {
@@ -1013,7 +1098,15 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                             if (!c.pressed) {
                                 if (pulling) {
                                     val v = tracker.calculateVelocity().y
-                                    if (spotlight.value > 0.35f || v > 1200f) { opened = true; viewModel.openSpotlight() }
+                                    releaseSpeed = v / pullPx
+                                    if (v > -400f && (spotlight.value > 0.35f || v > 700f)) {
+                                        opened = true
+                                        // At once and with the finger's speed; the view model only follows.
+                                        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                                            spotlight.animateTo(1f, IosSpring.spotlight(), initialVelocity = releaseSpeed.coerceIn(0f, 12f))
+                                        }
+                                        viewModel.openSpotlight()
+                                    }
                                 }
                                 break
                             }
@@ -1026,18 +1119,20 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                                         viewModel.expandStatusBar(); c.consume(); break
                                     }
                                     if (!settings.enableSwipeDownSpotlight || onStack) break
+                                    noteSearchPill()
+                                    startedAt = spotlight.value.coerceIn(0f, 1f)
                                     pulling = true
                                 } else if (abs(dx) > slop || dy < -slop) break
                             }
                             if (pulling) {
                                 c.consume()
                                 // Rubber-band past the full reveal, like a UIScrollView.
-                                val raw = (dy - slop) / pullPx
+                                val raw = startedAt + (dy - slop) / pullPx
                                 val p = if (raw <= 1f) raw else 1f + (raw - 1f) * 0.25f
-                                scope.launch { spotlight.snapTo(p.coerceAtLeast(0f)) }
+                                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { spotlight.snapTo(p.coerceAtLeast(0f)) }
                             }
                         } } finally {
-                            if (pulling && !opened) scope.launch { spotlight.animateTo(0f, spring(0.9f, 400f)) }
+                            if (pulling && !opened) scope.launch { spotlight.animateTo(0f, IosSpring.spotlight(), initialVelocity = releaseSpeed.coerceIn(-12f, 0f)) }
                         }
                     }
                 }
@@ -1058,16 +1153,10 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                         .weight(1f)
                         .fillMaxWidth()
                         .graphicsLayer {
-                            val sp = spotlight.value.coerceIn(0f, 1f)
-                            // Fades out under Spotlight; cross-fades to the frosted snapshot
-                            // under folders and menus (stays faintly visible until it is ready).
-                            // Under Spotlight the frosted copy takes over, as under folders.
-                            val f = if (canFrost) maxOf(frost.value, sp) else frost.value
-                            // No offscreen buffer for the fade: alpha goes straight onto the draws.
+                            // The blurred copy grows over it and then takes its place; nothing moves or shrinks.
                             compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
-                            alpha = if (canFrost) 1f - f else (1f - sp) * (1f - f * 0.75f)
-                            val s = 1f - sp * 0.03f - f * 0.02f
-                            scaleX = s; scaleY = s
+                            alpha = if (canFrost) { if (frostCover() >= 1f) 0f else 1f }
+                            else (1f - spotlight.value.coerceIn(0f, 1f)) * (1f - frost.value * 0.75f)
                         }
                         .drawWithContent {
                             homeLayer.record { this@drawWithContent.drawContent() }
@@ -1075,19 +1164,21 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                         }
                 ) {
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                    CompositionLocalProvider(LocalOverscrollConfiguration provides null) {
+                    CompositionLocalProvider(LocalOverscrollFactory provides IosPageRubberBandFactory) {
                         HorizontalPager(
                             state = pagerState,
                             userScrollEnabled = !anyOverlay && !drag.active && !md.active,
-                            flingBehavior = PagerDefaults.flingBehavior(state = pagerState, pagerSnapDistance = PagerSnapDistance.atMost(1)),
-                            beyondViewportPageCount = 1,
+                            flingBehavior = rememberIosPagerFling(pagerState),
+                            // All pages stay ready once the launcher has settled: no page is built while it slides in.
+                            // (Not in edit mode, where every icon of every page would keep jiggling.)
+                            beyondViewportPageCount = if (allPagesReady && !state.isJiggleMode) homePageCount + 1 else 1,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .onGloballyPositioned {
                                     pageSizePx = it.size
                                     gridOrigin = it.boundsInRoot().topLeft + Offset(0f, with(density) { topPad.toPx() })
                                 }
-                        ) { pageIndex ->
+                        ) { pageIndex -> CompositionLocalProvider(LocalOverscrollFactory provides IosRubberBandFactory) {
                             when (pageIndex) {
                                 0 -> TodayView(
                                     widgets = state.todayWidgets,
@@ -1175,20 +1266,20 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                                                     it.kind != WidgetKind.SOLVADO_SHOP && it.kind != WidgetKind.SOLVADO_ADMIN &&
                                                         (it.kind != WidgetKind.SPACER || state.isJiggleMode)
                                                 }?.let { hs.widgetName(it.kind) },
-                                                dragEnabled = !anyOverlay || state.selectedAppForMenu != null,
+                                                dragEnabled = actions.dragAllowed,
                                                 actions = actions
                                             )
                                         }
                                     }
                                 }
                             }
-                        }
+                        } }
                     }
 
                     HomeChrome(
                         modifier = Modifier.align(Alignment.BottomCenter),
                         dockModifier = Modifier
-                            .onGloballyPositioned { dockRect = it.boundsInRoot() }
+                            .then(dockPlace.modifier)
                             .homeDragGesture(
                                 key = "dock",
                                 jiggle = state.isJiggleMode,
@@ -1202,7 +1293,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                                 onMove = actions.moveDrag,
                                 onEnd = actions.endDrag
                             ),
-                        onDockIconBounds = actions.dockIconBounds,
+                        onDockIconPlaced = dockIconRects.put,
                         hiddenPkg = if (minimal) md.pkg else (drag.item as? HomeGridItem.AppItem)?.packageName?.takeIf { drag.active && !drag.dropping },
                         onRemove = if (minimal) actions.minimalRemove else null,
                         bottomGap = dockBottomGap,
@@ -1224,12 +1315,12 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                         dockHeight = dockHeight,
                         glassOpacity = settings.glassOpacity,
                         isJiggleMode = state.isJiggleMode,
-                        fade = actions.edgeFraction,
+                        shift = actions.chromeShift,
                         onSearch = actions.spotlight,
                         onAppClick = actions.openApp,
                         onAppLongClick = actions.appMenu,
-                        onSearchBounds = { searchPillRect = it },
-                        searchMorphing = { spotlight.value > 0.002f && actions.edgeFraction() < 0.01f }
+                        searchPlace = searchPill,
+                        searchMorphing = { spotlight.value > 0.002f }
                     )
                     }
                 }
@@ -1238,22 +1329,19 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
 
         val spotlightUp by remember { androidx.compose.runtime.derivedStateOf { spotlight.value > 0.002f } }
         // Composed in the same frame Spotlight starts opening, so the home never shows unblurred while it fades.
-        if (canFrost && (showFrost || needsFrost || spotlightUp || state.isSpotlightOpen)) {
+        if (canFrost && (showFrost || needsFrost || spotlightUp || state.isSpotlightOpen || warmUp > 0f)) {
             Box(
                 Modifier
                     .padding(top = IosMetrics.statusBarHeight)
                     .fillMaxSize()
                     .graphicsLayer {
                         compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
-                        val fv = maxOf(frost.value, spotlight.value.coerceIn(0f, 1f))
-                        alpha = fv * 0.9f
-                        val s = 1.03f - 0.03f * fv
-                        scaleX = s; scaleY = s
+                        alpha = if (warmUp > 0f) 0.004f else frostCover()
                     }
                     .drawBehind {
                         val k = FrostDownscale
-                        // Spotlight blurs much harder than folders: nothing of the home screen stays readable.
-                        val r = if (spotlight.value > frost.value) 16f else 7f
+                        // Android takes a radius, the measured values are the blur's standard deviation.
+                        val r = (((if (warmUp > 0f) warmUp.dp.toPx() else homeBlur()) / k - 0.5f) / 0.57735f).coerceAtLeast(0.5f)
                         frostLayer.renderEffect = BlurEffect(r, r, TileMode.Clamp)
                         frostLayer.record(size = IntSize((size.width / k).roundToInt().coerceAtLeast(1), (size.height / k).roundToInt().coerceAtLeast(1))) {
                             scale(1f / k, 1f / k, pivot = Offset.Zero) { drawLayer(homeLayer) }
@@ -1315,68 +1403,28 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                         p = p, w = w, h = h, appMap = state.appMap, iconSize = iconSize,
                         labelSize = settings.labelFontSizeSp, showLabels = false, showBadges = false,
                         jiggle = false, folderTarget = false, env = widgetEnv, widgetLabel = null,
-                        dragEnabled = false, actions = InertActions
+                        dragEnabled = actions.dragAllowed, actions = InertActions
                     )
                 }
             }
         }
 
         // ---------------------------------------------------------- overlays
-        val askPhotos = androidx.activity.compose.rememberLauncherForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
-        ) { _ ->
-            viewModel.refreshSpotlightAccess()
-            if (!viewModel.spotlightContent.hasFileAccess()) viewModel.requestFileAccess()
-        }
-        val spotlightExtras = remember(
-            state.spotlightTopActions, state.spotlightSuggestedActions, state.spotlightSettings,
-            state.spotlightFiles, state.spotlightPhotos, state.spotlightPhotoAccess, state.spotlightFileAccess, state.appMap, state.spotlightNotes, state.spotlightPeople
-        ) {
-            com.tms.os.launcher.ui.home.SpotlightExtras(
-                topActions = state.spotlightTopActions,
-                suggestedActions = state.spotlightSuggestedActions,
-                settings = state.spotlightSettings,
-                files = state.spotlightFiles,
-                photos = state.spotlightPhotos,
-                notes = state.spotlightNotes,
-                people = state.spotlightPeople,
-                appLabel = { pkg -> state.appMap[pkg]?.displayLabel ?: pkg },
-                onNote = { id -> leftToApp = true; viewModel.openSpotlightNote(id) },
-                mediaAccess = state.spotlightPhotoAccess && state.spotlightFileAccess,
-                iconOf = { pkg -> state.appMap[pkg]?.iconBitmap },
-                thumbnail = { uri, px -> viewModel.spotlightContent.thumbnail(uri, px) },
-                onQuickAction = { a -> leftToApp = true; viewModel.runQuickAction(a); viewModel.closeSpotlight() },
-                onSetting = { hit -> leftToApp = true; viewModel.openSpotlightSetting(hit) },
-                onFile = { f -> leftToApp = true; viewModel.openSpotlightFile(f) },
-                onPhoto = { ph -> leftToApp = true; viewModel.openSpotlightPhoto(ph) },
-                onFilesApp = { leftToApp = true; viewModel.openFilesApp() },
-                onGallery = { leftToApp = true; viewModel.openGallery() },
-                onAllowMedia = {
-                    if (!viewModel.spotlightContent.hasPhotoAccess()) askPhotos.launch(
-                        if (Build.VERSION.SDK_INT >= 33) android.Manifest.permission.READ_MEDIA_IMAGES else android.Manifest.permission.READ_EXTERNAL_STORAGE
-                    ) else viewModel.requestFileAccess()
-                }
-            )
-        }
-        IosSpotlight(
-            visible = state.isSpotlightOpen,
-            progress = { spotlight.value },
-            query = state.spotlightQuery,
-            results = state.spotlightResults,
-            contacts = state.spotlightContacts,
-            mathResult = state.spotlightMathResult,
-            settings = settings,
+        SpotlightHost(
+            viewModel = viewModel,
+            progress = remember { { spotlight.value } },
             strings = strings,
             hs = hs,
-            extras = spotlightExtras,
-            origin = searchPillRect.takeIf { actions.edgeFraction() < 0.01f },
-            onQueryChange = viewModel::updateSpotlightQuery,
-            onAppClick = { app -> leftToApp = true; viewModel.launchFromSpotlight(app.packageName) },
-            onAppLongClick = { app -> viewModel.selectAppForContextMenu(app) },
-            onContactCall = { contact -> viewModel.dialContact(contact.phoneNumber) },
-            onContactMessage = { contact -> viewModel.messageContact(contact.phoneNumber) },
-            onWebSearch = { query, engine -> viewModel.searchWeb(query, engine) },
-            onClose = { viewModel.closeSpotlight() }
+            origin = pillOrigin,
+            originShift = actions.chromeShift,
+            ready = allPagesReady,
+            onLeave = remember { { leftToApp = true } },
+            // Pushed up, Spotlight follows the finger back to the home screen.
+            onPush = remember { { p -> scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { spotlight.snapTo(p) } } },
+            onPushEnd = remember { { speed, close ->
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { spotlight.animateTo(if (close) 0f else 1f, IosSpring.spotlight(), initialVelocity = speed) }
+                if (close) viewModel.closeSpotlight()
+            } }
         )
 
         val carriedPkg = (drag.item as? HomeGridItem.AppItem)?.packageName
@@ -1392,6 +1440,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                     dragEdge = if (inSession) fs.edge else 0,
                     onSlots = { slots, page -> folderSlots[folder.folderId] = slots to page },
                     onClosed = { if (fs.folderId != folder.folderId && sessionFolder?.folderId == folder.folderId) sessionFolder = null },
+                    onClosing = { folderLeaving = true },
                     onDragStart = { app, iconTopLeft, downAt, at ->
                         ownerFolder = folder
                         actions.startExternalDrag(app.packageName, iconTopLeft, downAt, at)
@@ -1475,7 +1524,8 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 onMoveToFolder = { folderId -> viewModel.moveAppIntoFolder(app.packageName, folderId) },
                 onCreateFolder = { title -> viewModel.createNewFolderWithApp(app.packageName, title) },
                 onLaunch = { viewModel.launchApp(app.packageName) },
-                onDismiss = { viewModel.selectAppForContextMenu(null) }
+                onDismiss = { viewModel.selectAppForContextMenu(null) },
+                onClosing = { menuLeaving = true }
             )
         }
 
@@ -1549,7 +1599,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 showGallery = false
                 if (isToday) viewModel.addWidget(kinds.first(), size, toToday = true, index = 0, stack = kinds)
                 else {
-                    val first = pages.getOrNull(homePageIndex * perScreen)?.firstOrNull()?.item
+                    val first = pages.getOrNull(homePageIndex() * perScreen)?.firstOrNull()?.item
                     val index = first?.let { f -> state.homeGridItems.indexOfFirst { it.id == f.id } } ?: state.homeGridItems.size
                     viewModel.addWidget(kinds.first(), size, toToday = false, index = index.coerceAtLeast(0), stack = kinds)
                 }
@@ -1558,7 +1608,7 @@ private fun LauncherHomeContent(viewModel: LauncherViewModel, onOpenSettingsActi
                 showGallery = false
                 if (isToday) viewModel.addWidget(kind, size, toToday = true, index = 0)
                 else {
-                    val first = pages.getOrNull(homePageIndex * perScreen)?.firstOrNull()?.item
+                    val first = pages.getOrNull(homePageIndex() * perScreen)?.firstOrNull()?.item
                     val index = first?.let { f -> state.homeGridItems.indexOfFirst { it.id == f.id } } ?: state.homeGridItems.size
                     viewModel.addWidget(kind, size, toToday = false, index = index.coerceAtLeast(0))
                 }
@@ -1635,7 +1685,7 @@ private fun GridItem(
     folderTarget: Boolean,
     env: WidgetEnv,
     widgetLabel: String?,
-    dragEnabled: Boolean,
+    dragEnabled: () -> Boolean,
     actions: HomeActions
 ) {
     val item0 = p.item
@@ -1644,7 +1694,8 @@ private fun GridItem(
     val dragModifier = if (actions === InertActions) Modifier else Modifier.homeDragGesture(
         key = item0.id,
         jiggle = jiggle,
-        enabled = dragEnabled,
+        enabled = true,
+        allowed = dragEnabled,
         onStart = { downAt, at -> actions.startDrag(item0, downAt, at) },
         onMove = actions.moveDrag,
         onEnd = actions.endDrag
@@ -1655,7 +1706,6 @@ private fun GridItem(
     val onWidgetTap = actions.widgetTap
     val onEnterJiggle = actions.enterJiggle
     val onRemove = { actions.remove(item0) }
-    val onStackBounds = actions.stackBounds
     when (val item = p.item) {
         is HomeGridItem.AppItem -> appMap[item.packageName]?.let { app ->
             Box(Modifier.size(w, h).then(dragModifier), contentAlignment = Alignment.TopCenter) {
@@ -1687,7 +1737,8 @@ private fun GridItem(
                 isHighlightedTarget = folderTarget,
                 onClickWithBounds = { b -> onFolderClick(item, b) },
                 onLongClick = onEnterJiggle,
-                onRemove = onRemove
+                onRemove = onRemove,
+                appsAway = { actions.folderOpen(item.folderId) }
             )
         }
         is HomeGridItem.WidgetItem -> {
@@ -1696,7 +1747,6 @@ private fun GridItem(
             val wh = minOf(h, w * (item.size.canonicalHeight() / item.size.canonicalWidth()))
             var current by remember(item.widgetId) { mutableStateOf(item.kinds.first()) }
             val hoverScale by animateFloatAsState(if (folderTarget) 1.05f else 1f, spring(0.7f, 500f), label = "stackHover")
-            DisposableEffect(item.widgetId) { onDispose { onStackBounds(item.widgetId, null) } }
             Box(Modifier.size(w, h).then(dragModifier)) {
                 Box(Modifier.size(w, wh).jiggle(jiggle, item.widgetId.hashCode(), 0.7f).graphicsLayer { scaleX = hoverScale; scaleY = hoverScale }) {
                     val surface = Modifier
@@ -1714,7 +1764,7 @@ private fun GridItem(
                         )
                     if (item.isStack) IosSmartStack(
                         item.kinds, item.size, env,
-                        surface.onGloballyPositioned { onStackBounds(item.widgetId, it.boundsInRoot()) },
+                        surface.onPlaced { actions.stackPlaced(item.widgetId, it) },
                         onCurrent = { current = it }
                     ) else IosWidget(item.kind, item.size, env, surface, config = item.config)
                     RemoveBadge(jiggle, Modifier.offset((-8).dp, (-8).dp), onClick = onRemove)
@@ -1738,7 +1788,7 @@ private fun GridItem(
 private fun HomeChrome(
     modifier: Modifier,
     dockModifier: Modifier,
-    onDockIconBounds: (String, Rect) -> Unit,
+    onDockIconPlaced: (String, LayoutCoordinates) -> Unit,
     hiddenPkg: String?,
     onRemove: ((AppInfo) -> Unit)?,
     bottomGap: Dp,
@@ -1759,11 +1809,12 @@ private fun HomeChrome(
     dockHeight: Dp,
     glassOpacity: Float,
     isJiggleMode: Boolean,
-    fade: () -> Float,
+    /** Pages the dock has moved out with the home pages: -1..1. */
+    shift: () -> Float,
     onSearch: () -> Unit,
     onAppClick: (AppInfo, Rect) -> Unit,
     onAppLongClick: (AppInfo, Rect) -> Unit,
-    onSearchBounds: (Rect) -> Unit = {},
+    searchPlace: Whereabouts,
     /** True while Spotlight's field is the pill (it grew out of it): the pill itself is not drawn. */
     searchMorphing: () -> Boolean = { false }
 ) {
@@ -1771,26 +1822,21 @@ private fun HomeChrome(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                // Dock and search pill slide away on Today View and App Library.
-                val f = fade()
-                alpha = 1f - f
-                translationY = f * 60.dp.toPx()
-            }
+            // As on iOS the dock belongs to the home pages: it leaves sideways with the last one
+            // (App Library) and with the first one (Today View), right under the finger.
+            .graphicsLayer { translationX = shift() * size.width }
             .padding(bottom = bottomGap)
     ) {
         Box(Modifier.height(PillAreaHeight).padding(top = 10.dp, bottom = 16.dp), contentAlignment = Alignment.Center) {
-            // Pager state is read here, in this small scope, not in the whole screen.
-            androidx.compose.animation.Crossfade(targetState = showSearch && !isPaging(), animationSpec = tween(200), label = "pageControl") { search ->
-                if (search) IosSearchButton(
-                    text = strings.search,
-                    onClick = onSearch,
-                    modifier = Modifier
-                        .onGloballyPositioned { onSearchBounds(it.boundsInRoot()) }
-                        .graphicsLayer { alpha = if (searchMorphing()) 0f else 1f }
-                )
-                else IosPageDots(count = pageCount, selected = currentPage())
-            }
+            // Pager state is read inside the pill, not in the whole screen.
+            if (showSearch || pageCount > 1) IosPagePill(
+                text = strings.search,
+                count = pageCount,
+                selected = currentPage,
+                showDots = { !showSearch || isPaging() },
+                onClick = onSearch,
+                modifier = searchPlace.modifier.graphicsLayer { alpha = if (searchMorphing()) 0f else 1f }
+            )
         }
 
         if (showDock) BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = dockMargin), contentAlignment = Alignment.Center) {
@@ -1822,7 +1868,7 @@ private fun HomeChrome(
                         ) {
                             Box(
                                 Modifier
-                                    .onGloballyPositioned { onDockIconBounds(app.packageName, it.boundsInRoot()) }
+                                    .onPlaced { onDockIconPlaced(app.packageName, it) }
                                     .graphicsLayer { alpha = if (app.packageName == hiddenPkg) 0f else 1f }
                             ) {
                                 IosAppIcon(
@@ -1872,7 +1918,7 @@ private interface HomeOps {
     fun enterJiggle()
     fun exitJiggle()
     fun remove(item: HomeGridItem)
-    fun stackBounds(id: String, r: Rect?)
+    fun stackPlaced(id: String, at: LayoutCoordinates)
     fun startDrag(item: HomeGridItem, downAt: Offset, at: Offset)
     fun startExternalDrag(pkg: String, iconTopLeft: Offset, downAt: Offset, at: Offset)
     fun moveDrag(at: Offset)
@@ -1886,7 +1932,9 @@ private interface HomeOps {
     fun minimalRemove(pkg: String)
     fun spotlight()
     fun pod(title: String, apps: List<AppInfo>, origin: Rect)
-    fun dockIconBounds(pkg: String, r: Rect)
+    fun dragAllowed(): Boolean
+    fun shift(): Float
+    fun folderOpen(id: String): Boolean
     fun edge(): Float
     fun pageForDots(): Int
     fun isPaging(): Boolean
@@ -1910,7 +1958,7 @@ private class HomeActions(ops: androidx.compose.runtime.State<HomeOps>?) {
     val enterJiggle: () -> Unit = { ops?.value?.enterJiggle() }
     val exitJiggle: () -> Unit = { ops?.value?.exitJiggle() }
     val remove: (HomeGridItem) -> Unit = { i -> ops?.value?.remove(i) }
-    val stackBounds: (String, Rect?) -> Unit = { id, r -> ops?.value?.stackBounds(id, r) }
+    val stackPlaced: (String, LayoutCoordinates) -> Unit = { id, at -> ops?.value?.stackPlaced(id, at) }
     val startDrag: (HomeGridItem, Offset, Offset) -> Unit = { i, d, a -> ops?.value?.startDrag(i, d, a) }
     val startExternalDrag: (String, Offset, Offset, Offset) -> Unit = { p, t, d, a -> ops?.value?.startExternalDrag(p, t, d, a) }
     val moveDrag: (Offset) -> Unit = { a -> ops?.value?.moveDrag(a) }
@@ -1921,7 +1969,9 @@ private class HomeActions(ops: androidx.compose.runtime.State<HomeOps>?) {
     val minimalRemove: (AppInfo) -> Unit = { a -> ops?.value?.minimalRemove(a.packageName) }
     val clock: () -> Unit = { ops?.value?.widgetTap(WidgetKind.CLOCK) }
     val pod: (String, List<AppInfo>, Rect) -> Unit = { t, a, o -> ops?.value?.pod(t, a, o) }
-    val dockIconBounds: (String, Rect) -> Unit = { p, r -> ops?.value?.dockIconBounds(p, r) }
+    val dragAllowed: () -> Boolean = { ops?.value?.dragAllowed() ?: false }
+    val chromeShift: () -> Float = { ops?.value?.shift() ?: 0f }
+    val folderOpen: (String) -> Boolean = { id -> ops?.value?.folderOpen(id) ?: false }
     val edgeFraction: () -> Float = { ops?.value?.edge() ?: 0f }
     val pageForDots: () -> Int = { ops?.value?.pageForDots() ?: 0 }
     val isPaging: () -> Boolean = { ops?.value?.isPaging() ?: false }
@@ -1929,6 +1979,14 @@ private class HomeActions(ops: androidx.compose.runtime.State<HomeOps>?) {
 
 /** For the carried copy of an item while dragging: looks the same, does nothing. */
 private val InertActions = HomeActions(null)
+
+/** Where the dock icons are; plain storage, asked only when a drag begins. */
+private class PlaceBook {
+    private val at = HashMap<String, LayoutCoordinates>()
+    val put: (String, LayoutCoordinates) -> Unit = { key, c -> at[key] = c }
+    fun anyContains(p: Offset) = at.values.any { it.isAttached && it.boundsInRoot().contains(p) }
+    operator fun get(key: String): Rect? = at[key]?.takeIf { it.isAttached }?.boundsInRoot()
+}
 
 /** A category opened from the App Library and the pod it grows out of. */
 private data class OpenPod(val title: String, val apps: List<AppInfo>, val origin: Rect)
@@ -1939,5 +1997,5 @@ private val PodCloseSpring = spring(dampingRatio = 1f, stiffness = 170f, visibil
 /** iOS' standard ease curve for fades. */
 private val IosEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
 
-/** The frosted backdrop is rendered at 1/8 of the screen size. */
-private const val FrostDownscale = 8f
+/** The blurred backdrop is rendered at a quarter of the screen size. */
+private const val FrostDownscale = 4f

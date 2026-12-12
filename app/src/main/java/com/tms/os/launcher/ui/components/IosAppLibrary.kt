@@ -26,7 +26,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.foundation.Image
@@ -114,7 +113,15 @@ import com.tms.os.launcher.ui.theme.IosMaterial
 import com.tms.os.launcher.ui.theme.IosSquircle
 import com.tms.os.launcher.ui.theme.IosStrings
 import com.tms.os.launcher.ui.theme.IosText
+import com.tms.os.launcher.ui.motion.growingBlur
+import com.tms.os.launcher.ui.motion.rememberIosFling
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onInterceptKeyBeforeSoftKeyboard
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.layout
+import com.tms.os.launcher.ui.theme.Whereabouts
 import com.tms.os.launcher.ui.theme.wallpaperGlass
+import androidx.compose.runtime.derivedStateOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -228,24 +235,28 @@ fun IosAppLibraryPage(
         }
     }
     LaunchedEffect(searching) { if (pull.value > 0f) pull.animateTo(0f, spring(dampingRatio = 0.9f, stiffness = 380f)) }
-    // 0 = pods, 1 = alphabetical search list. One spring drives pill, button and content.
-    val searchT by animateFloatAsState(if (searching) 1f else 0f, spring(dampingRatio = 0.9f, stiffness = 380f), label = "librarySearch")
+    // Read only while placing and drawing. 0 = pods, 1 = alphabetical search list. One spring drives pill, button and content.
+    val search = animateFloatAsState(if (searching) 1f else 0f, spring(dampingRatio = 0.9f, stiffness = 380f), label = "librarySearch")
 
     // The pods are recorded once per frame; the search pill shows them blurred
     // where they scroll underneath it, like the iOS material.
     val canBlur = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
     val gridLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     val pillLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
-    var gridOrigin by remember { mutableStateOf(Offset.Zero) }
-    var pillOrigin by remember { mutableStateOf(Offset.Zero) }
+    val gridPlace = remember { Whereabouts() }
+    val pillPlace = remember { Whereabouts() }
     val density = LocalDensity.current
     val pillBlurPx = with(density) { 14.dp.toPx() }
 
-    var pageOrigin by remember { mutableStateOf(Offset.Zero) }
+    val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    // While the pods rest at the top nothing lies under the pill or the fading top edge. Then the page
+    // is drawn plainly, without the extra full-screen buffer and blur - that is how it slides in.
+    val scrolled by remember { derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0 } }
+    val pagePlace = remember { Whereabouts() }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .onGloballyPositioned { pageOrigin = it.positionInRoot() }
+            .then(pagePlace.modifier)
             .graphicsLayer {
                 val p = podProgress().coerceIn(0f, 1f)
                 if (p > 0f) {
@@ -255,30 +266,30 @@ fun IosAppLibraryPage(
                     val sc = 1f - 0.12f * p
                     scaleX = sc; scaleY = sc
                     podOrigin?.let { o ->
+                        val pageOrigin = pagePlace.origin
                         transformOrigin = TransformOrigin(((o.center.x - pageOrigin.x) / size.width).coerceIn(0f, 1f), ((o.center.y - pageOrigin.y) / size.height).coerceIn(0f, 1f))
                     }
-                    if (canBlur) renderEffect = androidx.compose.ui.graphics.BlurEffect(p * 10.dp.toPx(), p * 10.dp.toPx(), androidx.compose.ui.graphics.TileMode.Decal)
-                } else { renderEffect = null; scaleX = 1f; scaleY = 1f }
+                } else { scaleX = 1f; scaleY = 1f }
             }
+            .growingBlur { podProgress().coerceIn(0f, 1f) * 6.dp.toPx() }
     ) {
         // ------------------------------------------------------------- pods
         Box(
             Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { gridOrigin = it.positionInRoot() }
+                .then(gridPlace.modifier)
                 .graphicsLayer {
                     // Behind the search list the library stays, blurred and dimmed.
-                    val t = searchT
-                    alpha = 1f - 0.45f * t
-                    renderEffect = if (canBlur && t > 0.01f) androidx.compose.ui.graphics.BlurEffect(t * 26.dp.toPx(), t * 26.dp.toPx(), androidx.compose.ui.graphics.TileMode.Decal) else null
+                    alpha = 1f - 0.45f * search.value
                     // Pods fade out at the top edge instead of being cut off.
-                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen
+                    compositingStrategy = if (scrolled) androidx.compose.ui.graphics.CompositingStrategy.Offscreen else androidx.compose.ui.graphics.CompositingStrategy.Auto
                 }
+                .growingBlur { search.value.coerceIn(0f, 1f) * 16.dp.toPx() }
                 .drawWithContent {
                     gridLayer.record { this@drawWithContent.drawContent() }
                     drawLayer(gridLayer)
                     val fade = 12.dp.toPx()
-                    drawRect(
+                    if (scrolled) drawRect(
                         Brush.verticalGradient(0f to Color.Transparent, 1f to Color.Black, startY = 0f, endY = fade),
                         blendMode = androidx.compose.ui.graphics.BlendMode.DstIn
                     )
@@ -290,6 +301,8 @@ fun IosAppLibraryPage(
                 verticalArrangement = Arrangement.spacedBy(9.dp),
                 horizontalArrangement = Arrangement.spacedBy(PodGap),
                 userScrollEnabled = !searching,
+                state = gridState,
+                flingBehavior = rememberIosFling(),
                 modifier = Modifier.fillMaxSize().nestedScroll(pullToSearch).graphicsLayer { translationY = pull.value }
             ) {
                 items(pods, key = { it.id }) { pod ->
@@ -311,14 +324,21 @@ fun IosAppLibraryPage(
 
         // ------------------------------------------------------ search list
         // Slides up over the blurred library; holds every touch while it is there.
-        if (searching || searchT > 0.01f) {
+        val listThere by remember { derivedStateOf { search.value > 0.01f } }
+        // Built ahead of time and kept, but placed only while it is needed: the first frame of the
+        // search has nothing left to build.
+        var listReady by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) { delay(1200); listReady = true }
+        val listShown = searching || listThere
+        if (listShown || listReady) {
             Box(
                 Modifier
+                    .layout { m, c -> val list = m.measure(c); layout(list.width, list.height) { if (listShown) list.place(0, 0) } }
                     .fillMaxSize()
                     .padding(top = 9.dp + 43.dp)
                     .graphicsLayer {
-                        alpha = searchT.coerceIn(0f, 1f)
-                        translationY = (1f - searchT) * 90.dp.toPx()
+                        alpha = search.value.coerceIn(0f, 1f)
+                        translationY = (1f - search.value) * 90.dp.toPx()
                     }
                     .clickable(remember { MutableInteractionSource() }, null, enabled = searching) {}
             ) {
@@ -327,7 +347,7 @@ fun IosAppLibraryPage(
                     onAppClick = { app, b -> closeSearch(); onAppClick(app, b) },
                     onAppLongClick = onAppLongClick,
                     onScroll = { focus.clearFocus(); keyboard?.hide() },
-                    modifier = Modifier.fillMaxSize().imePadding()
+                    modifier = Modifier.fillMaxSize().then(if (listShown) Modifier.imePadding() else Modifier)
                 )
             }
         }
@@ -341,7 +361,7 @@ fun IosAppLibraryPage(
                 modifier = Modifier
                     .weight(1f)
                     .height(43.dp)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .then(pillPlace.modifier)
                     .clickable(remember { MutableInteractionSource() }, null) {
                         if (!searching) searching = true else { runCatching { fieldFocus.requestFocus() }; keyboard?.show() }
                     }
@@ -357,12 +377,13 @@ fun IosAppLibraryPage(
                             .wallpaperGlass(CircleShape, tint = IosMaterial.pod.copy(alpha = 0.55f), rim = 0f)
                             .drawBehind {
                                 // The pods passing underneath, blurred.
-                                if (searchT < 0.99f) {
+                                if (scrolled && search.value < 0.99f) {
                                     pillLayer.renderEffect = androidx.compose.ui.graphics.BlurEffect(pillBlurPx, pillBlurPx, androidx.compose.ui.graphics.TileMode.Clamp)
                                     pillLayer.record(size = androidx.compose.ui.unit.IntSize(size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1))) {
-                                        translate(gridOrigin.x - pillOrigin.x, gridOrigin.y - pillOrigin.y) { drawLayer(gridLayer) }
+                                        val by = gridPlace.origin - pillPlace.origin
+                                        translate(by.x, by.y) { drawLayer(gridLayer) }
                                     }
-                                    pillLayer.alpha = 1f - searchT
+                                    pillLayer.alpha = (1f - search.value).coerceIn(0f, 1f)
                                     drawLayer(pillLayer)
                                 }
                                 drawRect(Color(0xFF2A2A2D).copy(alpha = 0.35f))
@@ -374,7 +395,10 @@ fun IosAppLibraryPage(
                 // Centred at rest, gliding to the left edge when searching.
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 14.dp).align(BiasAlignment(horizontalBias = -searchT, verticalBias = 0f))
+                    modifier = Modifier.padding(horizontal = 14.dp).align(Alignment.CenterStart).layout { m, c ->
+                        val label = m.measure(c.copy(minWidth = 0))
+                        layout(c.maxWidth, label.height) { label.place(((c.maxWidth - label.width) / 2f * (1f - search.value)).toInt(), 0) }
+                    }
                 ) {
                     Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.92f), modifier = Modifier.size(21.dp))
                     Spacer(Modifier.width(7.dp))
@@ -387,6 +411,11 @@ fun IosAppLibraryPage(
                             textStyle = IosText.body.copy(color = Color.White),
                             cursorBrush = SolidColor(Color.White),
                             modifier = Modifier.width(IntrinsicSize.Min).widthIn(min = 2.dp).focusRequester(fieldFocus)
+                                // One "back" ends the search together with the keyboard.
+                                .onInterceptKeyBeforeSoftKeyboard { key ->
+                                    if (key.key != androidx.compose.ui.input.key.Key.Back) false
+                                    else { if (key.type == androidx.compose.ui.input.key.KeyEventType.KeyUp) closeSearch(); true }
+                                }
                         )
                     }
                 }
@@ -446,8 +475,8 @@ private fun LibraryCategoryPod(
     onOpen: (Rect) -> Unit
 ) {
     val apps = pod.preview
-    var podBounds by remember { mutableStateOf(Rect.Zero) }
-    val open = { onOpen(podBounds) }
+    val place = remember { Whereabouts() }
+    val open = { onOpen(place.bounds) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val podSize = maxWidth
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
@@ -455,7 +484,7 @@ private fun LibraryCategoryPod(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f)
-                    .onGloballyPositioned { podBounds = it.boundsInRoot() }
+                    .then(place.modifier)
                     .wallpaperGlass(RoundedCornerShape(25.dp), tint = PodTint, rim = 0.16f)
                     .clickable(remember { MutableInteractionSource() }, null, onClick = open)
                     .padding(12.dp)
@@ -526,18 +555,18 @@ private fun LibraryAppIcon(
         Spacer(Modifier.size(size))
         return
     }
-    var bounds by remember { mutableStateOf(Rect.Zero) }
+    val place = remember { Whereabouts() }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(size)
-            .onGloballyPositioned { bounds = it.boundsInRoot() }
+            .then(place.modifier)
             .then(
                 if (interactive) Modifier.combinedClickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = { onAppClick(app, bounds) },
-                    onLongClick = { onAppLongClick(app, bounds) }
+                    onClick = { onAppClick(app, place.bounds) },
+                    onLongClick = { onAppLongClick(app, place.bounds) }
                 ) else Modifier
             )
     ) {
@@ -619,11 +648,12 @@ private fun LibraryAlphabeticalList(
     Box(modifier.fillMaxWidth()) {
         LazyColumn(
             state = listState,
+            flingBehavior = rememberIosFling(),
             contentPadding = PaddingValues(top = 14.dp, bottom = 24.dp),
             modifier = Modifier.fillMaxSize().nestedScroll(keyboardAway)
         ) {
             items(sorted, key = { it.packageName }) { app ->
-                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val place = remember { Whereabouts() }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -632,12 +662,12 @@ private fun LibraryAlphabeticalList(
                         .combinedClickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { onAppClick(app, bounds) },
-                            onLongClick = { onAppLongClick(app, bounds) }
+                            onClick = { onAppClick(app, place.bounds) },
+                            onLongClick = { onAppLongClick(app, place.bounds) }
                         )
                         .padding(start = 22.dp)
                 ) {
-                    Box(Modifier.size(44.dp).onGloballyPositioned { bounds = it.boundsInRoot() }) {
+                    Box(Modifier.size(44.dp).then(place.modifier)) {
                         if (app.iconBitmap != null) Image(app.iconBitmap, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         else Box(Modifier.clip(IosSquircle)) { LibraryLetterIcon(app.displayLabel, 44.dp) }
                     }

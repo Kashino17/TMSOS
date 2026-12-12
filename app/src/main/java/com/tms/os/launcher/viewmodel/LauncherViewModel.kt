@@ -89,6 +89,18 @@ data class LauncherUiState(
 ) {
     val isAnyOverlayOpen: Boolean
         get() = isSpotlightOpen || activeFolder != null || activeCategoryModal != null || selectedAppForMenu != null
+
+    /**
+     * The state without everything that only Spotlight shows. The home screen listens to this:
+     * a keystroke in Spotlight changes several of those fields and must not rebuild the pages behind it.
+     */
+    fun homeOnly(): LauncherUiState = copy(
+        spotlightQuery = "", spotlightResults = emptyList(), spotlightShortcuts = emptyList(), spotlightContacts = emptyList(),
+        spotlightMathResult = null, spotlightTopActions = emptyList(), spotlightHistory = emptyList(),
+        spotlightSuggestedActions = emptyList(), spotlightSettings = emptyList(), spotlightFiles = emptyList(),
+        spotlightPhotos = emptyList(), spotlightPhotoAccess = false, spotlightFileAccess = false,
+        spotlightNotes = emptyList(), spotlightPeople = emptyList()
+    )
 }
 
 class LauncherViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,6 +108,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private val repository = LauncherRepository(application.applicationContext)
     val spotlightContent = com.tms.os.launcher.data.SpotlightContent(application.applicationContext)
     private var spotlightMediaJob: kotlinx.coroutines.Job? = null
+    /** Searching runs one query at a time beside the main thread, so typing never holds up a frame. */
+    private val searchThread = kotlinx.coroutines.Dispatchers.Default.limitedParallelism(1)
     private val solvadoRepo = com.tms.os.launcher.data.SolvadoRepository(application.applicationContext)
 
     private val _uiState = MutableStateFlow(
@@ -291,6 +305,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                     storageRamInfo = repository.getStorageAndRamInfo()
                 )
             }
+            prepareSpotlight()
         }
     }
 
@@ -364,27 +379,30 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     private fun launchVerified(packageName: String, options: android.os.Bundle? = null) {
         val ok = repository.launchApp(packageName, options)
         if (ok) {
-            _uiState.update { state ->
-                val updatedApps = state.allApps.map { app ->
-                    if (app.packageName == packageName) {
-                        app.copy(
-                            launchCount = app.launchCount + 1,
-                            lastLaunchedTime = System.currentTimeMillis()
-                        )
-                    } else app
+            _uiState.update {
+                it.copy(isSpotlightOpen = false, activeFolder = null, activeCategoryModal = null, selectedAppForMenu = null)
+            }
+            // The launch count reorders suggestions and recents, which touches every page. That
+            // waits until the app covers the screen instead of costing frames while it opens.
+            viewModelScope.launch {
+                kotlinx.coroutines.delay(650)
+                _uiState.update { state ->
+                    val updatedApps = state.allApps.map { app ->
+                        if (app.packageName == packageName) {
+                            app.copy(
+                                launchCount = app.launchCount + 1,
+                                lastLaunchedTime = System.currentTimeMillis()
+                            )
+                        } else app
+                    }
+                    state.copy(
+                        allApps = updatedApps,
+                        appMap = updatedApps.associateBy { it.packageName },
+                        recentPackages = computeRecentPackages(updatedApps, state.dockPackages),
+                        categorizedApps = buildCategoryMap(updatedApps)
+                    )
                 }
-                val appMap = updatedApps.associateBy { it.packageName }
-                state.copy(
-                    allApps = updatedApps,
-                    appMap = appMap,
-                    recentPackages = computeRecentPackages(updatedApps, state.dockPackages),
-                    categorizedApps = buildCategoryMap(updatedApps),
-                    isSpotlightOpen = false,
-                    spotlightQuery = "",
-                    activeFolder = null,
-                    activeCategoryModal = null,
-                    selectedAppForMenu = null
-                )
+                prepareSpotlight()
             }
         }
     }
@@ -591,40 +609,56 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(spotlightHistory = emptyList()) }
     }
 
+    /**
+     * Opens Spotlight. Its first screen was prepared beforehand ([prepareSpotlight]), so all that
+     * happens in the frame the animation starts in is one flag.
+     */
     fun openSpotlight() {
-        com.tms.os.launcher.notes.NoteStore.get(getApplication()).reloadIfChanged()
-        val apps = _uiState.value.allApps
         _uiState.update {
-            it.copy(
-                isSpotlightOpen = true,
-                spotlightQuery = "",
-                spotlightResults = SpotlightSearchEngine.searchApps("", apps.forSpotlight()),
-                spotlightShortcuts = emptyList(),
-                spotlightContacts = emptyList(),
-                spotlightMathResult = null,
-                spotlightSettings = emptyList(),
-                spotlightFiles = emptyList(),
-                spotlightPhotos = emptyList(),
-                spotlightPhotoAccess = spotlightContent.hasPhotoAccess(),
-                spotlightFileAccess = spotlightContent.hasFileAccess(),
-                selectedAppForMenu = null
-            )
+            val fresh = if (it.spotlightQuery.isEmpty()) it else it.withoutSpotlightResults()
+            fresh.copy(isSpotlightOpen = true, selectedAppForMenu = null)
         }
-        val suggested = _uiState.value.spotlightResults.take(8)
+        if (_uiState.value.spotlightResults.isEmpty()) prepareSpotlight()
         // Chats of messaging apps, read once per Spotlight opening and searched by name while typing.
         viewModelScope.launch {
+            kotlinx.coroutines.delay(350)
             peopleIndex = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repository.peopleShortcuts() }
             val q = _uiState.value.spotlightQuery
             if (q.isNotBlank()) _uiState.update { it.copy(spotlightPeople = matchPeople(q)) }
         }
-        viewModelScope.launch {
+    }
+
+    private var suggestJob: kotlinx.coroutines.Job? = null
+
+    /** Suggestions and their shortcut rows, worked out while nobody is waiting for them. */
+    private fun prepareSpotlight() {
+        suggestJob?.cancel()
+        suggestJob = viewModelScope.launch {
+            val apps = _uiState.value.allApps.forSpotlight()
+            if (apps.isEmpty()) return@launch
+            val suggested = kotlinx.coroutines.withContext(searchThread) { SpotlightSearchEngine.searchApps("", apps) }
+            _uiState.update { if (it.spotlightQuery.isEmpty() && it.spotlightResults != suggested) it.copy(spotlightResults = suggested) else it }
             // One shortcut each from the first suggested apps that publish any (like "Selfie" for the camera).
             val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 suggested.asSequence().mapNotNull { repository.quickActions(it.packageName, limit = 1).firstOrNull() }.take(2).toList()
             }
-            _uiState.update { if (it.isSpotlightOpen) it.copy(spotlightSuggestedActions = rows) else it }
+            _uiState.update { it.copy(spotlightSuggestedActions = rows) }
         }
     }
+
+    private fun LauncherUiState.withoutSpotlightResults() = copy(
+        spotlightQuery = "",
+        spotlightResults = emptyList(),
+        spotlightShortcuts = emptyList(),
+        spotlightContacts = emptyList(),
+        spotlightMathResult = null,
+        spotlightTopActions = emptyList(),
+        spotlightSettings = emptyList(),
+        spotlightFiles = emptyList(),
+        spotlightPhotos = emptyList(),
+        spotlightNotes = emptyList(),
+        spotlightPeople = emptyList()
+    )
 
     private var peopleIndex: List<com.tms.os.launcher.model.AppQuickAction> = emptyList()
 
@@ -808,65 +842,79 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     /** The launcher itself is found in the App Library, not in Spotlight. */
     private fun List<AppInfo>.forSpotlight() = filterNot { it.packageName == getApplication<Application>().packageName }
 
+    /** Starts closing; what was found stays until the fade is over ([spotlightGone]). */
     fun closeSpotlight() {
-        _uiState.update {
-            it.copy(
-                isSpotlightOpen = false,
-                spotlightQuery = "",
-                spotlightShortcuts = emptyList(),
-                spotlightContacts = emptyList(),
-                spotlightMathResult = null,
-                spotlightSettings = emptyList(),
-                spotlightFiles = emptyList(),
-                spotlightPhotos = emptyList(),
-                spotlightNotes = emptyList(),
-                spotlightPeople = emptyList()
-            )
-        }
+        _uiState.update { it.copy(isSpotlightOpen = false) }
     }
 
+    /** Spotlight has left the screen: the next opening starts empty, with suggestions ready. */
+    fun spotlightGone() {
+        val s = _uiState.value
+        if (s.isSpotlightOpen || s.spotlightQuery.isEmpty()) return
+        searchJob?.cancel(); spotlightMediaJob?.cancel()
+        _uiState.update { if (it.isSpotlightOpen) it else it.withoutSpotlightResults() }
+        prepareSpotlight()
+    }
+
+    private var searchJob: kotlinx.coroutines.Job? = null
+
     fun updateSpotlightQuery(query: String) {
-        val state = _uiState.value
-        val results = SpotlightSearchEngine.searchApps(query, state.allApps.forSpotlight())
-        val shortcuts = SpotlightSearchEngine.generateQuickShortcuts(query, results)
-        val contacts = SpotlightSearchEngine.searchContacts(query, state.allContacts)
-        val mathResult = SpotlightSearchEngine.evaluateMathOrConversion(query)
-
-        _uiState.update {
-            it.copy(
-                spotlightQuery = query,
-                spotlightResults = results,
-                spotlightShortcuts = shortcuts,
-                spotlightContacts = contacts,
-                spotlightMathResult = mathResult,
-                spotlightTopActions = if (results.firstOrNull()?.packageName == it.spotlightResults.firstOrNull()?.packageName && query.isNotBlank()) it.spotlightTopActions else emptyList()
-            )
-        }
-        val appPairs = results.take(4).map { it.packageName to it.displayLabel }
-        _uiState.update { it.copy(spotlightNotes = searchNotesForSpotlight(query), spotlightPeople = matchPeople(query)) }
-        _uiState.update { it.copy(spotlightSettings = spotlightContent.searchSettings(query, appPairs)) }
+        // The field shows the letter at once; everything found for it follows.
+        _uiState.update { it.copy(spotlightQuery = query) }
+        searchJob?.cancel()
         spotlightMediaJob?.cancel()
-        if (query.trim().length < 2) {
-            _uiState.update { it.copy(spotlightFiles = emptyList(), spotlightPhotos = emptyList()) }
-        } else spotlightMediaJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(120) // typing fast: only the last query reads MediaStore
-            val (files, photos) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                spotlightContent.searchFiles(query, 12) to spotlightContent.searchPhotos(query, 24)
+        searchJob = viewModelScope.launch {
+            val state = _uiState.value
+            val apps = state.allApps.forSpotlight()
+            val found = kotlinx.coroutines.withContext(searchThread) {
+                val results = SpotlightSearchEngine.searchApps(query, apps)
+                LauncherUiState(
+                    spotlightResults = results,
+                    spotlightShortcuts = SpotlightSearchEngine.generateQuickShortcuts(query, results),
+                    spotlightContacts = SpotlightSearchEngine.searchContacts(query, state.allContacts),
+                    spotlightMathResult = SpotlightSearchEngine.evaluateMathOrConversion(query),
+                    spotlightNotes = searchNotesForSpotlight(query),
+                    spotlightPeople = matchPeople(query),
+                    spotlightSettings = spotlightContent.searchSettings(query, results.take(4).map { it.packageName to it.displayLabel })
+                )
             }
-            _uiState.update { if (it.spotlightQuery == query) it.copy(spotlightFiles = files, spotlightPhotos = photos) else it }
-        }
-        val top = results.firstOrNull()
-        if (top != null && query.isNotBlank()) viewModelScope.launch {
-            val actions = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repository.quickActions(top.packageName, limit = 3) }
-            _uiState.update { s -> if (s.spotlightResults.firstOrNull()?.packageName == top.packageName) s.copy(spotlightTopActions = actions) else s }
-        }
+            val results = found.spotlightResults
+            val short = query.trim().length < 2
+            _uiState.update {
+                if (it.spotlightQuery != query) it else it.copy(
+                    spotlightResults = results,
+                    spotlightShortcuts = found.spotlightShortcuts,
+                    spotlightContacts = found.spotlightContacts,
+                    spotlightMathResult = found.spotlightMathResult,
+                    spotlightNotes = found.spotlightNotes,
+                    spotlightPeople = found.spotlightPeople,
+                    spotlightSettings = found.spotlightSettings,
+                    spotlightFiles = if (short) emptyList() else it.spotlightFiles,
+                    spotlightPhotos = if (short) emptyList() else it.spotlightPhotos,
+                    spotlightTopActions = if (results.firstOrNull()?.packageName == it.spotlightResults.firstOrNull()?.packageName && query.isNotBlank()) it.spotlightTopActions else emptyList()
+                )
+            }
+            if (!short) spotlightMediaJob = viewModelScope.launch {
+                kotlinx.coroutines.delay(120) // typing fast: only the last query reads MediaStore
+                val (files, photos) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    spotlightContent.searchFiles(query, 12) to spotlightContent.searchPhotos(query, 24)
+                }
+                _uiState.update { if (it.spotlightQuery == query) it.copy(spotlightFiles = files, spotlightPhotos = photos) else it }
+            }
+            val top = results.firstOrNull()
+            if (top != null && query.isNotBlank()) viewModelScope.launch {
+                val actions = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { repository.quickActions(top.packageName, limit = 3) }
+                _uiState.update { s -> if (s.spotlightQuery == query && s.spotlightResults.firstOrNull()?.packageName == top.packageName) s.copy(spotlightTopActions = actions) else s }
+            }
 
-        if (state.settings.instantLaunchSingleSearchResult &&
-            query.trim().length >= 2 &&
-            results.size == 1 &&
-            mathResult == null
-        ) {
-            launchApp(results[0].packageName)
+            if (state.settings.instantLaunchSingleSearchResult &&
+                _uiState.value.let { it.isSpotlightOpen && it.spotlightQuery == query } &&
+                query.trim().length >= 2 &&
+                results.size == 1 &&
+                found.spotlightMathResult == null
+            ) {
+                launchApp(results[0].packageName)
+            }
         }
     }
 
@@ -1270,7 +1318,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun returnHome() {
         _uiState.update {
             it.copy(homePressGeneration = it.homePressGeneration + 1,
-                isSpotlightOpen = false, spotlightQuery = "", activeFolder = null,
+                isSpotlightOpen = false, activeFolder = null,
                 activeCategoryModal = null, selectedAppForMenu = null, isJiggleMode = false)
         }
     }

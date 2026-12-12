@@ -114,8 +114,6 @@ class NoteStore private constructor(context: Context) {
     /** Only the Notes app's own process writes; the launcher just reads (Spotlight, widget). */
     private val writer = runCatching { android.app.Application.getProcessName().endsWith(":notes") }.getOrDefault(true)
 
-    init { scope.launch { load() } }
-
     /**
      * The Notes app runs in its own process: the launcher (Spotlight, widget)
      * re-reads the file when it changed on disk.
@@ -129,6 +127,10 @@ class NoteStore private constructor(context: Context) {
     /** All writes run one after another on this single lane, never two at once. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val writeLane = Dispatchers.IO.limitedParallelism(1)
+
+    // Last of all: loading runs on another thread and needs every file above. Started earlier it
+    // could overtake the constructor and find [backup] still missing, which ended the launcher.
+    init { scope.launch { load() } }
 
     private fun readState(f: File): NotesState? =
         if (!f.exists() || f.length() == 0L) null else runCatching { parse(JSONObject(f.readText())) }.getOrNull()

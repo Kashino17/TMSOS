@@ -124,6 +124,7 @@ class NotesActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        with(com.tms.os.launcher.ui.motion.DisplayRate) { useFastestDisplayMode() }
         NotesDiagnostics.event("Fortgesetzt")
     }
 

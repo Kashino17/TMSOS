@@ -24,7 +24,10 @@ class SettingsActivity : ComponentActivity() {
         hideSystemStatusBar()
 
         setContent {
-            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            CompositionLocalProvider(
+                LocalLayoutDirection provides LayoutDirection.Ltr,
+                androidx.compose.foundation.LocalOverscrollFactory provides com.tms.os.launcher.ui.motion.IosRubberBandFactory
+            ) {
                 com.tms.os.launcher.ui.components.IosTextEditing {
                 IosSettingsScreen(
                     viewModel = viewModel,
@@ -43,6 +46,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        with(com.tms.os.launcher.ui.motion.DisplayRate) { useFastestDisplayMode() }
         hideSystemStatusBar()
         viewModel.refreshSystemStatus()
     }

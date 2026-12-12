@@ -8,6 +8,18 @@ Ein maßgeschneiderter, werbefreier und kostenloser **iOS-Style Homescreen-Launc
 
 ---
 
+## Neu in v5.13.0 – Flüssig wie iOS
+Alle Bewegungen wurden an echtem iOS 27 nachgemessen (Simulator, Bild für Bild und in Apples Zeitlupe) und auf dieselben Federn umgestellt.
+- **120 Hz:** Der Launcher fordert jetzt die schnellste Bildrate des Displays an, auf- und zugeklappt. Vorher hat er das nie getan; viele Handys fallen dann auf 60 Hz zurück, sobald der Finger das Display verlässt.
+- **Seiten:** Nach dem Loslassen ist eine Seite sofort auf Tempo und rastet ohne Nachschleichen ein. Am ersten und letzten Bildschirm federt sie nach, statt hart anzuschlagen. Dasselbe gilt für Widget-Stapel, Ordnerseiten und Listen.
+- **Dock:** Es wandert mit der Seite zur Seite hinaus, wenn es zur App-Mediathek oder zur Heute-Ansicht geht.
+- **Suche:** Der Home-Bildschirm wird stufenlos unschärfer statt überblendet. Feld, Tastatur und Vorschläge bewegen sich als eine Einheit; das Tempo des Fingers wird übernommen. Die Suche lässt sich wieder nach oben wegschieben, „Zurück“ schließt sie in einem Zug, und während sie ausblendet, zählt schon die nächste Berührung.
+- **Ordner:** Die kleinen Icons wachsen direkt an ihren Platz (vorher erschien erst ein leeres Feld). Beim Schließen wird der Hintergrund gleichzeitig wieder scharf statt erst danach.
+- **Weniger Arbeit pro Bild:** Glasflächen werden beim Wischen nicht mehr neu gezeichnet, die Suche wird beim Öffnen nicht mehr neu aufgebaut, Suchergebnisse entstehen neben der Animation. Alle Seiten, die Suche und die App-Liste liegen fertig bereit.
+- **Vorab übersetzt:** Ein Baseline-Profil sagt Android, welcher Code fertig kompiliert sein soll. Android erledigt das nach einem Update von selbst, sobald das Handy ruhig am Ladekabel liegt – direkt nach der Installation kann deshalb noch nicht alles ganz rund laufen.
+- **Behoben:** Der Launcher konnte beim Start gelegentlich abstürzen (seit v5.11.4): Der Notizen-Speicher begann zu laden, bevor er fertig eingerichtet war.
+- Neues Fundament: Compose 1.11 (vorher 1.7).
+
 ## Neu in v5.12.12 – Dunkle App-Symbole: Kalender & Co.
 - Behoben: Icons mit einem farbigen Kopfbalken über einer hellen Fläche (z. B. Samsung Kalender) blieben im Symbolstil „iOS Dunkel“ hell. TMS OS hielt den farbigen Balken für einen Teil des Hintergrunds. Jetzt wird nur die helle Fläche dunkel, der Balken behält seine Farbe und das Datum wird hell.
 - Die transparenten Ecken klassischer Icons werden mit der Farbe aufgefüllt, die die meisten Ränder haben – nicht mehr mit der Farbe der Oberkante.
@@ -279,6 +291,10 @@ Ein maßgeschneiderter, werbefreier und kostenloser **iOS-Style Homescreen-Launc
    - **Hardware-Blur** hinter allen Overlays, echte **Zoom-from-Icon**-App-Animation, **Jiggle-Modus** mit „Bearbeiten"/„Fertig"-Leiste wie auf iOS.
 
 ---
+
+## Flüssigkeit
+- Die gemessenen iOS-Werte stehen in `ui/motion/SpringCurve.kt`; `SpringCurveTest` vergleicht das Umblättern mit einer aufgezeichneten iOS-Bewegung.
+- Das Baseline-Profil (`app/src/main/baseline-prof.txt`) nach größeren Änderungen an der Oberfläche neu aufnehmen: `./gradlew :app:assembleRelease -PfullNames`, dann `tools/record-baseline-profile.sh emulator-5554`.
 
 ## Build aus dem Quellcode
 ```bash
